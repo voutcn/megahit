@@ -710,12 +710,14 @@ def build_library():
         try:
             os.mkfifo(fifo_path)
         except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP):
+            if exc.errno not in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.ENOTSUP):
                 raise
             raise Usage(
                 'Cannot create a named pipe at {0}: {1}. '
                 'Use --tmp-dir with a writable directory on a filesystem '
-                'that supports named pipes.'.format(fifo_path, exc.strerror)
+                'that supports named pipes and a new output directory.'.format(
+                    fifo_path, exc.strerror or str(exc)
+                )
             ) from exc
         fifos.append(fifo_path)
         p = subprocess.Popen('{0} > {1}'.format(command, fifo_path), shell=True, preexec_fn=os.setsid)
