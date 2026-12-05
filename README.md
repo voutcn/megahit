@@ -78,6 +78,15 @@ To see the full manual, run `megahit` without parameters or with `-h`.
 
 Also, our [wiki](https://github.com/voutcn/megahit/wiki) may be helpful.
 
+### Temporary directory for compressed inputs
+
+MEGAHIT uses named pipes (FIFOs) to read gzip and bzip2 input. By default,
+these pipes are created under the output directory's `tmp` subdirectory.
+If `os.mkfifo` fails, for example with `OSError: [Errno 22] Invalid argument`,
+check whether that filesystem supports named pipes. Use
+`--tmp-dir /path/to/writable/local-scratch` with an existing directory on
+a filesystem that supports FIFOs. The output directory can stay where it is.
+
 ### Examples
 
 There is an example of a real assembly on this [wiki page](https://github.com/voutcn/megahit/wiki/An-example-of-real-assembly) 
