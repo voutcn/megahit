@@ -20,6 +20,7 @@
 
 
 
+import errno
 import getopt
 import json
 import logging
@@ -706,7 +707,18 @@ def build_library():
     def create_fifo(read_type, num, command):
         fifo_path = os.path.join(opt.temp_dir, 'inpipe.{0}.{1}'.format(read_type, num))
         remove_if_exists(fifo_path)
-        os.mkfifo(fifo_path)
+        try:
+            os.mkfifo(fifo_path)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.ENOTSUP):
+                raise
+            raise Usage(
+                'Cannot create a named pipe at {0}: {1}. '
+                'Use --tmp-dir with a writable directory on a filesystem '
+                'that supports named pipes and a new output directory.'.format(
+                    fifo_path, exc.strerror or str(exc)
+                )
+            ) from exc
         fifos.append(fifo_path)
         p = subprocess.Popen('{0} > {1}'.format(command, fifo_path), shell=True, preexec_fn=os.setsid)
         pipes.append(p)
