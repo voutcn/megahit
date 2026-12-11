@@ -25,7 +25,7 @@
 #include <stdint.h>
 
 #ifndef PACKAGE_VERSION
-#define PACKAGE_VERSION "v1.2.9"
+#define PACKAGE_VERSION "r20261126"
 #endif
 
 #include "sdbg/sdbg_def.h"
