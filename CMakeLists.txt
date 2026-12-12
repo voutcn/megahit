@@ -87,9 +87,9 @@ if (STATIC_BUILD)
     set_target_properties(megahit_core megahit_core_popcnt megahit_core_no_hw_accel PROPERTIES LINK_SEARCH_END_STATIC ON)
 endif (STATIC_BUILD)
 
-target_link_libraries(megahit_core ${ZLIB_LIBRARIES})
-target_link_libraries(megahit_core_popcnt ${ZLIB_LIBRARIES})
-target_link_libraries(megahit_core_no_hw_accel ${ZLIB_LIBRARIES})
+target_link_libraries(megahit_core ${ZLIB_LIBRARIES} OpenMP::OpenMP_CXX)
+target_link_libraries(megahit_core_popcnt ${ZLIB_LIBRARIES} OpenMP::OpenMP_CXX)
+target_link_libraries(megahit_core_no_hw_accel ${ZLIB_LIBRARIES} OpenMP::OpenMP_CXX)
 
 add_custom_target(
         megahit ALL

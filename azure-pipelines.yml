@@ -6,18 +6,18 @@ trigger:
       - .travis.yml
 
 jobs:
-  - job: ubuntu_1604
+  - job: ubuntu
     pool:
-      vmImage: 'Ubuntu-16.04'
+      vmImage: 'ubuntu-latest'
     strategy:
       matrix:
-        python36:
-          python.version: '3.6'
+        debug:
+          python.version: '3.12'
           build.type: 'Debug'
           sanitizer: 'ON'
           static: 'OFF'
-        Python27:
-          python.version: '2.7'
+        static:
+          python.version: '3.12'
           build.type: 'Release'
           sanitizer: 'OFF'
           static: 'ON'
@@ -36,20 +36,18 @@ jobs:
   - job: macos
     strategy:
       matrix:
-        1013:
-          image: macos-10.13
         latest:
           image: macos-latest
     pool:
       vmImage: $(image)
     steps:
       - script: |
-          brew install cmake gcc@9 zlib bzip2
+          brew install cmake libomp
         displayName: 'install dependencies'
       - script: |
           mkdir build
           cd build
-          CC=gcc-9 CXX=g++-9 cmake ..
+          cmake -DOpenMP_ROOT=$(brew --prefix libomp) ..
           make simple_test -j `sysctl -n hw.physicalcpu`
         displayName: 'build and test'
 
@@ -66,7 +64,7 @@ jobs:
           sanitizer: 'ON'
           coverage: 'OFF'
     pool:
-      vmImage: 'Ubuntu-16.04'
+      vmImage: 'ubuntu-latest'
     steps:
       - script: |
           mkdir build
