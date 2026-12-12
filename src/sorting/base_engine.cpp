@@ -320,7 +320,11 @@ void BaseSequenceSortingEngine::Lv1FetchAndSortLaunchMt() {
   thread_status.thread_offset.resize(n_threads_, -1);
   thread_status.rank.resize(n_threads_, 0);
   omp_set_num_threads(n_threads_);
-#pragma omp parallel for schedule(dynamic)
+  // Lv2Sort sizes each thread's lv2 region by the first bucket it takes, so a
+  // thread must get buckets in increasing index order (decreasing size).
+  // OpenMP 5.0 made plain schedule(dynamic) nonmonotonic, and LLVM libomp then
+  // lets threads steal earlier, larger buckets, overflowing lv1_offsets_.
+#pragma omp parallel for schedule(monotonic : dynamic)
   for (auto i = lv1_start_bucket_; i < lv1_end_bucket_; ++i) {
     Lv2Sort(&thread_status, i, omp_get_thread_num());
   }
