@@ -5,8 +5,8 @@
 #ifndef MEGAHIT_LOCALASM_MAPPING_RESULT_H
 #define MEGAHIT_LOCALASM_MAPPING_RESULT_H
 
+#include <algorithm>
 #include <cstdint>
-#include <deque>
 #include <vector>
 #include "hash_mapper.h"
 #include "kmlib/kmbitvector.h"
@@ -64,8 +64,8 @@ class MappingResultCollector {
     return ret;
   }
 
-  const std::deque<uint64_t> &GetMappingResults(int64_t contig_id,
-                                                uint8_t strand) {
+  const std::vector<uint64_t> &GetMappingResults(int64_t contig_id,
+                                                 uint8_t strand) {
     auto &results = strand == 0 ? fwd_mappings_ : bwd_mappings_;
     auto &ret = results[contig_id];
     std::sort(ret.begin(), ret.end());
@@ -94,8 +94,8 @@ class MappingResultCollector {
     return ret;
   }
 
-  std::vector<std::deque<uint64_t>> fwd_mappings_;
-  std::vector<std::deque<uint64_t>> bwd_mappings_;
+  std::vector<std::vector<uint64_t>> fwd_mappings_;
+  std::vector<std::vector<uint64_t>> bwd_mappings_;
   AtomicBitVector locks_;
 };
 
