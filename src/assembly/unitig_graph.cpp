@@ -93,7 +93,7 @@ UnitigGraph::UnitigGraph(SDBG *sdbg)
       if (!locks.at(edge_idx)) {
         uint64_t cur_edge = edge_idx;
         uint64_t rc_edge = sdbg_->EdgeReverseComplement(edge_idx);
-        uint64_t depth = sdbg_->EdgeMultiplicity(edge_idx);
+        uint64_t depth = 0;
         uint32_t length = 0;
         // whether it is marked before entering the loop
         bool rc_marked = locks.at(rc_edge);
@@ -315,7 +315,9 @@ void UnitigGraph::Refresh(bool set_changed) {
         if (next_adapter.b() == adapter.b()) {
           break;
         }
-        next_adapter.SetFlag(kDeleted);
+        if (next_adapter.canonical_id() != adapter.canonical_id()) {
+          next_adapter.SetFlag(kDeleted);
+        }
         length += next_adapter.GetLength();
         total_depth += next_adapter.GetTotalDepth();
       }
