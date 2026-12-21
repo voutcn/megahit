@@ -20,7 +20,7 @@ UnitigGraph::UnitigGraph(SDBG *sdbg)
 // assemble simple paths
 #pragma omp parallel for reduction(+ : count_palindrome)
   for (uint64_t edge_idx = 0; edge_idx < sdbg_->size(); ++edge_idx) {
-    if (sdbg_->IsValidEdge(edge_idx) &&
+    if (!locks.at(edge_idx) && sdbg_->IsValidEdge(edge_idx) &&
         sdbg_->NextSimplePathEdge(edge_idx) == SDBG::kNullID &&
         locks.try_lock(edge_idx)) {
       bool will_be_added = true;
