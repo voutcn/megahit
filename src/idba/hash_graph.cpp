@@ -103,14 +103,20 @@ void HashGraph::AssembleFunc::operator()(HashGraphVertex &vertex) {
   if (!vertex.kmer().IsPalindrome()) {
     for (int strand = 0; strand < 2; ++strand) {
       HashGraphVertexAdaptor current(&vertex, strand);
+      // appending never changes the first kmer; the last one is `current`
+      const IdbaKmer first_kmer =
+          contig_builder.contig().GetIdbaKmer(0, hash_graph_->kmer_size_);
 
       while (true) {
         HashGraphVertexAdaptor next;
         if (!hash_graph_->GetNextVertexAdaptor(current, next)) break;
 
-        if (hash_graph_->IsPalindromeLoop(contig_builder.contig(), next)) break;
+        const IdbaKmer next_kmer = next.kmer();
+        IdbaKmer next_rc = next_kmer;
+        next_rc.ReverseComplement();
+        if (current.kmer() == next_rc) break;
 
-        if (hash_graph_->IsLoop(contig_builder.contig(), next)) return;
+        if (first_kmer == next_kmer) return;
 
         if (!next.status().LockPreempt(0)) return;
 
