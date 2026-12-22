@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "prefetching_offset_reader.h"
 #include "sequence/copy_substr.h"
 #include "sequence/io/async_sequence_reader.h"
 #include "sequence/io/edge/edge_reader.h"
@@ -628,8 +629,10 @@ void SeqToSdbg::Lv1FillOffsets(OffsetFiller &filler, int64_t seq_from,
 }
 
 void SeqToSdbg::Lv2ExtractSubString(OffsetFetcher &fetcher, SubstrPtr substr) {
-  while (fetcher.HasNext()) {
-    int64_t full_offset = fetcher.Next();
+  PrefetchingOffsetReader<OffsetFetcher, SeqPackage, 1> offset_reader(
+      fetcher, seq_pkg_);
+  while (offset_reader.HasNext()) {
+    int64_t full_offset = offset_reader.Next();
     auto seq_view = seq_pkg_.GetSeqViewByOffset(full_offset >> 1);
     int offset = (full_offset >> 1) - seq_view.full_offset_in_pkg();
     unsigned strand = full_offset & 1;
