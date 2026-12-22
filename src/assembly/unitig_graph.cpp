@@ -17,21 +17,40 @@ UnitigGraph::UnitigGraph(SDBG *sdbg)
   SpinLock path_lock;
   AtomicBitVector locks(sdbg_->size());
   size_t count_palindrome = 0;
+
+  // An edge has a simple-path predecessor iff the node between them has exactly
+  // one incoming & one outgoing edge. Evaluate it once for each node, instead of
+  // at both ends of each edge while walking along the paths.
+  AtomicBitVector has_prev(sdbg_->size());  // PrevSimplePathEdge() != kNullID
+  AtomicBitVector has_next(sdbg_->size());  // NextSimplePathEdge() != kNullID
+#pragma omp parallel for
+  for (uint64_t edge_idx = 0; edge_idx < sdbg_->size(); ++edge_idx) {
+    if (!sdbg_->IsLast(edge_idx)) {
+      continue;
+    }
+    uint64_t out_edge = sdbg_->UniqueEdgeOfNode(edge_idx);
+    if (out_edge == SDBG::kNullID) {
+      continue;
+    }
+    uint64_t in_edge = sdbg_->UniquePrevEdge(out_edge);
+    if (in_edge != SDBG::kNullID) {
+      has_prev.set(out_edge);
+      has_next.set(in_edge);
+    }
+  }
+
 // assemble simple paths
 #pragma omp parallel for reduction(+ : count_palindrome)
   for (uint64_t edge_idx = 0; edge_idx < sdbg_->size(); ++edge_idx) {
-    if (!locks.at(edge_idx) && sdbg_->IsValidEdge(edge_idx) &&
-        sdbg_->NextSimplePathEdge(edge_idx) == SDBG::kNullID &&
-        locks.try_lock(edge_idx)) {
+    if (!has_next.at(edge_idx) && !locks.at(edge_idx) &&
+        sdbg_->IsValidEdge(edge_idx) && locks.try_lock(edge_idx)) {
       bool will_be_added = true;
       uint64_t cur_edge = edge_idx;
-      uint64_t prev_edge;
       int64_t depth = sdbg_->EdgeMultiplicity(edge_idx);
       uint32_t length = 1;
 
-      while ((prev_edge = sdbg_->PrevSimplePathEdge(cur_edge)) !=
-             SDBG::kNullID) {
-        cur_edge = prev_edge;
+      while (has_prev.at(cur_edge)) {
+        cur_edge = sdbg_->UniquePrevEdge(cur_edge);
         if (!locks.try_lock(cur_edge)) {
           will_be_added = false;
           break;
@@ -58,8 +77,8 @@ UnitigGraph::UnitigGraph(SDBG *sdbg)
         uint64_t rc_cur_edge = rc_start;
         rc_end = rc_cur_edge;
         bool extend_full = true;
-        while ((rc_cur_edge = sdbg_->NextSimplePathEdge(rc_cur_edge)) !=
-               SDBG::kNullID) {
+        while (has_next.at(rc_cur_edge)) {
+          rc_cur_edge = sdbg_->UniqueNextEdge(rc_cur_edge);
           rc_end = rc_cur_edge;
           if (!locks.try_lock(rc_cur_edge)) {
             extend_full = false;

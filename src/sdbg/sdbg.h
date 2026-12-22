@@ -298,8 +298,18 @@ class SDBG {
     if (!IsValidEdge(edge_id)) {
       return -1;
     }
+    return CollectOutgoings<flag>(Forward(edge_id), outgoings);
+  }
+  /**
+   * Collect the outgoing edges of a node
+   * @tparam flag
+   * @param next_edge the last outgoing edge of the node
+   * @param outgoings same as `ComputeOutgoings`
+   * @return out degree of the node; -1 if flag invalid
+   */
+  template <uint8_t flag = 0>
+  int CollectOutgoings(uint64_t next_edge, uint64_t *outgoings) const {
     uint64_t outdegree = 0;
-    uint64_t next_edge = Forward(edge_id);
     do {
       if (IsValidEdge(next_edge)) {
         if (flag & kFlagMustEq0) {
@@ -378,6 +388,20 @@ class SDBG {
   uint64_t UniqueNextEdge(uint64_t edge_id) const {
     uint64_t ret = 0;
     if (ComputeOutgoings<kFlagWriteOut | kFlagMustEq1>(edge_id, &ret) == 1) {
+      return ret;
+    } else {
+      return kNullID;
+    }
+  }
+  /**
+   * @param last_edge the last outgoing edge of a node, i.e. IsLast(last_edge)
+   * @return if the node has only one outgoing edge, return that one; otherwise
+   * -1
+   */
+  uint64_t UniqueEdgeOfNode(uint64_t last_edge) const {
+    assert(IsLast(last_edge));
+    uint64_t ret = 0;
+    if (CollectOutgoings<kFlagWriteOut | kFlagMustEq1>(last_edge, &ret) == 1) {
       return ret;
     } else {
       return kNullID;
