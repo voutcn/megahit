@@ -366,7 +366,7 @@ std::string UnitigGraph::VertexToDNAString(VertexAdapter v) {
     int8_t cur_char = sdbg_->GetW(cur_edge);
     label.push_back("ACGT"[cur_char > 4 ? (cur_char - 5) : (cur_char - 1)]);
 
-    cur_edge = sdbg_->PrevSimplePathEdge(cur_edge);
+    cur_edge = sdbg_->UniquePrevEdge(cur_edge);
     if (cur_edge == SDBG::kNullID) {
       xfatal("{}, {}, {}, {}, ({}, {}), {}, {}\n", v.b(), v.e(), v.rb(), v.re(),
              sdbg_->EdgeReverseComplement(v.e()),
