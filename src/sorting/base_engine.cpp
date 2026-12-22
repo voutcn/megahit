@@ -215,9 +215,25 @@ void BaseSequenceSortingEngine::Lv0PrepareThreadPartition() {
   for (unsigned t = 0; t < n_threads_; ++t) {
     ThreadMeta &meta = thread_meta_[t];
     // distribute reads to partitions
-    int64_t average = meta_.num_sequences / n_threads_;
-    meta.seq_from = t * average;
-    meta.seq_to = t < n_threads_ - 1 ? (t + 1) * average : meta_.num_sequences;
+    // split by bases rather than by number of sequences: contigs and edges
+    // have very different lengths
+    meta.seq_from = t == 0 ? 0 : thread_meta_[t - 1].seq_to;
+    if (t == n_threads_ - 1 || meta_.num_sequences == 0) {
+      meta.seq_to = meta_.num_sequences;
+    } else {
+      double total = Lv0EncodeDiffBase(meta_.num_sequences - 1);
+      int64_t target = total * (t + 1) / n_threads_;
+      int64_t l = meta.seq_from, r = meta_.num_sequences;
+      while (l < r) {
+        int64_t mid = (l + r) / 2;
+        if (Lv0EncodeDiffBase(mid) < target) {
+          l = mid + 1;
+        } else {
+          r = mid;
+        }
+      }
+      meta.seq_to = l;
+    }
     meta.offset_base = meta.seq_from < meta_.num_sequences ?
         Lv0EncodeDiffBase(meta.seq_from) : std::numeric_limits<int64_t>::max();
   }
