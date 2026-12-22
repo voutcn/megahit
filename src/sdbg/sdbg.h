@@ -247,7 +247,17 @@ class SDBG {
     if (!IsValidEdge(edge_id)) {
       return -1;
     }
-
+    return CollectIncomings<flag>(edge_id, incomings);
+  }
+  /**
+   * Collect the incoming edges of a node
+   * @tparam flag
+   * @param edge_id any outgoing edge of the node, not necessarily valid
+   * @param incomings same as `ComputeIncomings`
+   * @return in degree of the node; -1 if flag invalid
+   */
+  template <uint8_t flag = 0>
+  int CollectIncomings(uint64_t edge_id, uint64_t *incomings) const {
     uint64_t first_income = Backward(edge_id);
     uint8_t c = GetW(first_income);
     unsigned count_ones = IsLastOrTip(first_income);
@@ -392,6 +402,26 @@ class SDBG {
     } else {
       return kNullID;
     }
+  }
+  /**
+   * get all outgoing edges of a node
+   * @param last_edge the last outgoing edge of a node, i.e. IsLast(last_edge)
+   * @param outgoings all outgoing edges' id will be written here
+   * @return out-degree of the node
+   */
+  int OutgoingEdgesOfNode(uint64_t last_edge, uint64_t *outgoings) const {
+    assert(IsLast(last_edge));
+    return CollectOutgoings<kFlagWriteOut>(last_edge, outgoings);
+  }
+  /**
+   * get all incoming edges of a node
+   * @param last_edge the last outgoing edge of a node, i.e. IsLast(last_edge)
+   * @param incomings all incoming edges' id will be written here
+   * @return in-degree of the node
+   */
+  int IncomingEdgesOfNode(uint64_t last_edge, uint64_t *incomings) const {
+    assert(IsLast(last_edge));
+    return CollectIncomings<kFlagWriteOut>(last_edge, incomings);
   }
   /**
    * @param last_edge the last outgoing edge of a node, i.e. IsLast(last_edge)
