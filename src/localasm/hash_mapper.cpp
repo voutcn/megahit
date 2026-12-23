@@ -3,6 +3,9 @@
 //
 
 #include "hash_mapper.h"
+#include <omp.h>
+#include <algorithm>
+#include <vector>
 #include "sequence/io/contig/contig_reader.h"
 #include "utils/utils.h"
 
@@ -70,30 +73,71 @@ void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
 
 #pragma omp parallel for reduction(+ : n_kmers)
   for (size_t i = 0; i < sz; ++i) {
-    n_kmers +=
-        (refseq_.GetSeqView(i).length() - seed_kmer_size + sparsity) / sparsity;
+    int len = refseq_.GetSeqView(i).length();
+    if (len >= seed_kmer_size) {
+      n_kmers += (len - seed_kmer_size + sparsity) / sparsity;
+    }
   }
 
   index_.reserve(n_kmers);
-  SpinLock mapper_lock;
 
-#pragma omp parallel for
-  for (size_t i = 0; i < sz; ++i) {
-    TKmer key;
-    auto contig_view = refseq_.GetSeqView(i);
-    for (int j = 0, len = contig_view.length(); j + seed_kmer_size <= len;
-         j += sparsity) {
-      auto ptr_and_offset = contig_view.raw_address(j);
-      key.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second,
-                      seed_kmer_size);
-      auto kmer = key.unique_format(seed_kmer_size);
-      auto offset = EncodeContigOffset(contig_view.id(), j, key != kmer);
-      std::lock_guard<SpinLock> lk(mapper_lock);
-      auto res = index_.emplace(kmer, offset);
-      if (!res.second) {
-        res.first->second |= 1ULL << 63;
+  struct SeedEntry {
+    TKmer kmer;
+    uint64_t offset;
+  };
+  const int num_threads = omp_get_max_threads();
+  std::vector<std::vector<SeedEntry>> thread_entries(num_threads);
+  static const size_t kMaxChunkContigs = 65536;
+  static const size_t kMaxChunkKmers = 1u << 20;
+
+  for (size_t chunk_begin = 0; chunk_begin < sz;) {
+    size_t chunk_end = chunk_begin;
+    size_t chunk_kmers = 0;
+    while (chunk_end < sz && (chunk_end - chunk_begin) < kMaxChunkContigs) {
+      int len = refseq_.GetSeqView(chunk_end).length();
+      size_t cnt = len >= seed_kmer_size
+                       ? static_cast<size_t>((len - seed_kmer_size + sparsity) /
+                                             sparsity)
+                       : 0;
+      if (chunk_end > chunk_begin && chunk_kmers + cnt > kMaxChunkKmers) {
+        break;
+      }
+      chunk_kmers += cnt;
+      ++chunk_end;
+    }
+
+#pragma omp parallel
+    {
+      int tid = omp_get_thread_num();
+      auto &local_entries = thread_entries[tid];
+      local_entries.clear();
+      TKmer key;
+#pragma omp for schedule(static)
+      for (size_t i = chunk_begin; i < chunk_end; ++i) {
+        auto contig_view = refseq_.GetSeqView(i);
+        for (int j = 0, len = contig_view.length(); j + seed_kmer_size <= len;
+             j += sparsity) {
+          auto ptr_and_offset = contig_view.raw_address(j);
+          key.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second,
+                          seed_kmer_size);
+          auto kmer = key.unique_format(seed_kmer_size);
+          auto offset = EncodeContigOffset(contig_view.id(), j, key != kmer);
+          local_entries.push_back(SeedEntry{kmer, offset});
+        }
       }
     }
+
+    for (int t = 0; t < num_threads; ++t) {
+      for (const auto &entry : thread_entries[t]) {
+        auto res = index_.emplace(entry.kmer, entry.offset);
+        if (!res.second) {
+          res.first->second |= 1ULL << 63;
+        }
+      }
+      thread_entries[t].clear();
+    }
+
+    chunk_begin = chunk_end;
   }
 
   xinfo("Number of contigs: {}, index size: {}\n", refseq_.seq_count(),
@@ -137,8 +181,8 @@ MappingRecord HashMapper::TryMap(const SeqPackage::SeqView &seq_view) const {
   bad_record.valid = false;
 
   int len = seq_view.length();
-  if (len < seed_kmer_size_ || len < 50)
-    return bad_record;  // too short reads not reliable
+  if (len < seed_kmer_size_ || len < 50 || index_.empty())
+    return bad_record;  // too short reads not reliable or empty index
 
   // small vector optimization
   static const int kArraySize = 3;
@@ -147,24 +191,51 @@ MappingRecord HashMapper::TryMap(const SeqPackage::SeqView &seq_view) const {
   std::unique_ptr<std::vector<MappingRecord>> v_mapping_records;
 
   auto ptr_and_offset = seq_view.raw_address();
-  TKmer kmer_f(ptr_and_offset.first, ptr_and_offset.second, seed_kmer_size_);
+  const uint32_t *seq_ptr = ptr_and_offset.first;
+  const unsigned seq_shift = ptr_and_offset.second;
+  TKmer kmer_f(seq_ptr, seq_shift, seed_kmer_size_);
   TKmer kmer_r = kmer_f;
   kmer_r.ReverseComplement(seed_kmer_size_);
 
-  for (int i = seed_kmer_size_ - 1; i < len; ++i) {
-    if (i >= seed_kmer_size_) {
-      uint8_t ch = seq_view.base_at(i);
+  static const int kPrefetchDist = 8;
+  struct SeedSlot {
+    TKmer kmer;
+    size_t hash;
+    uint8_t strand;
+    int pos;
+  };
+  SeedSlot ring[kPrefetchDist];
+  const KmerHash hash_fn = index_.hash_function();
+  const int total_seeds = len - seed_kmer_size_ + 1;
+  const int warmup = std::min(kPrefetchDist, total_seeds);
+
+  auto fill_slot = [&](int s_idx) {
+    int i = seed_kmer_size_ - 1 + s_idx;
+    if (s_idx > 0) {
+      uint8_t ch = static_cast<uint8_t>(
+          SeqPackage::TVector::at(seq_ptr, seq_shift + i));
       kmer_f.ShiftAppend(ch, seed_kmer_size_);
       kmer_r.ShiftPreappend(3 - ch, seed_kmer_size_);
     }
-
     uint8_t query_strand = kmer_f.cmp(kmer_r, seed_kmer_size_) <= 0 ? 0 : 1;
+    SeedSlot &slot = ring[s_idx & (kPrefetchDist - 1)];
+    slot.kmer = (query_strand == 0 ? kmer_f : kmer_r);
+    slot.hash = phmap::phmap_mix<sizeof(size_t)>()(hash_fn(slot.kmer));
+    slot.strand = query_strand;
+    slot.pos = i;
+    index_.prefetch_hash(slot.hash);
+  };
 
-    auto iter = index_.find(query_strand == 0 ? kmer_f : kmer_r);
+  auto consume_slot = [&](int s_idx) {
+    const SeedSlot &slot = ring[s_idx & (kPrefetchDist - 1)];
+    auto iter = index_.find(slot.kmer, slot.hash);
 
     if (iter == index_.end() || (iter->second >> 63) != 0) {
-      continue;
+      return;
     }
+
+    const int i = slot.pos;
+    const uint8_t query_strand = slot.strand;
 
     uint32_t contig_id, contig_offset;
     uint8_t contig_strand;
@@ -186,7 +257,7 @@ MappingRecord HashMapper::TryMap(const SeqPackage::SeqView &seq_view) const {
 
     if (contig_to - contig_from + 1 < len &&
         contig_to - contig_from + 1 < min_mapped_len_) {
-      continue;  // clipped alignment is considered iff its length >=
+      return;  // clipped alignment is considered iff its length >=
       // min_mapped_len_
     }
 
@@ -220,6 +291,17 @@ MappingRecord HashMapper::TryMap(const SeqPackage::SeqView &seq_view) const {
         }
       }
     }
+  };
+
+  for (int s = 0; s < warmup; ++s) {
+    fill_slot(s);
+  }
+  for (int s = warmup; s < total_seeds; ++s) {
+    consume_slot(s - warmup);
+    fill_slot(s);
+  }
+  for (int s = total_seeds - warmup; s < total_seeds; ++s) {
+    consume_slot(s);
   }
 
   if (n_mapping_records == 0) {
