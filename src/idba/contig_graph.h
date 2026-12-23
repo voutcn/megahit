@@ -32,7 +32,10 @@ class ContigGraph {
  public:
   using HashMap = phmap::flat_hash_map<IdbaKmer, uint32_t, Hash<IdbaKmer>>;
   explicit ContigGraph(uint32_t kmer_size = 0)
-      : num_edges_(0), kmer_size_(kmer_size) {}
+      : num_edges_(0),
+        kmer_size_(kmer_size),
+        edges_fresh_(false),
+        paths_merged_(false) {}
 
   ~ContigGraph() { clear(); }
 
@@ -44,6 +47,7 @@ class ContigGraph {
   void RefreshEdges();
 
   void AddEdge(ContigGraphVertexAdaptor from, ContigGraphVertexAdaptor to) {
+    SetModified();
     from.out_edges().Add(to.contig()[kmer_size_ - 1]);
     from.ReverseComplement();
     to.ReverseComplement();
@@ -52,6 +56,7 @@ class ContigGraph {
   }
 
   void RemoveEdge(ContigGraphVertexAdaptor current, int x) {
+    SetModified();
     current.out_edges().Remove(x);
     ContigGraphVertexAdaptor next = GetNeighbor(current, x);
     next.ReverseComplement();
@@ -95,6 +100,8 @@ class ContigGraph {
     vertices_.swap(contig_graph.vertices_);
     std::swap(num_edges_, contig_graph.num_edges_);
     std::swap(kmer_size_, contig_graph.kmer_size_);
+    std::swap(edges_fresh_, contig_graph.edges_fresh_);
+    std::swap(paths_merged_, contig_graph.paths_merged_);
   }
 
   uint32_t kmer_size() const { return kmer_size_; }
@@ -105,6 +112,7 @@ class ContigGraph {
     vertices_.clear();
     begin_kmer_map_.clear();
     in_kmer_count_table_.clear();
+    SetModified();
   }
 
  private:
@@ -112,6 +120,16 @@ class ContigGraph {
   const ContigGraph &operator=(const ContigGraph &);
 
   void BuildBeginIdbaKmerMap();
+
+  /**
+   * Must be called after changing the vertices or edges
+   */
+  void SetModified() {
+    edges_fresh_ = false;
+    paths_merged_ = false;
+  }
+
+  bool IsMerged(const std::deque<Sequence> &contigs) const;
 
   bool GetNextVertexAdaptor(ContigGraphVertexAdaptor &current,
                             ContigGraphVertexAdaptor &next) {
@@ -158,6 +176,10 @@ class ContigGraph {
   std::deque<ContigGraphVertex> vertices_;
   uint64_t num_edges_;
   uint32_t kmer_size_;
+  // Refresh() would change nothing
+  bool edges_fresh_;
+  // MergeSimplePaths() would change nothing
+  bool paths_merged_;
 
   HashMap in_kmer_count_table_;
 };

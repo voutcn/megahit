@@ -22,6 +22,7 @@ using namespace std;
 
 void ContigGraph::Initialize(const deque<Sequence> &contigs,
                              const deque<ContigInfo> &contig_infos) {
+  SetModified();
   vertices_.clear();
   vertices_.resize(contigs.size());
 
@@ -35,6 +36,7 @@ void ContigGraph::Initialize(const deque<Sequence> &contigs,
 }
 
 void ContigGraph::Refresh() {
+  if (edges_fresh_) return;
   RefreshVertices();
   RefreshEdges();
 }
@@ -84,6 +86,7 @@ void ContigGraph::RefreshEdges() {
   }
 
   num_edges_ = total_degree / 2;
+  edges_fresh_ = true;
 }
 
 void ContigGraph::ClearStatus() {
@@ -104,6 +107,7 @@ int64_t ContigGraph::Trim(int min_length) {
         (vertices_[i].in_edges().size() + vertices_[i].out_edges().size() <=
          1)) {
       vertices_[i].status().SetDeadFlag();
+      SetModified();
     }
   }
   Refresh();
@@ -172,6 +176,7 @@ int64_t ContigGraph::RemoveBubble() {
 
         if (rev_branch_group.Search() && rev_branch_group.end() == end) {
           branch_group.Merge();
+          SetModified();
           ++bubble;
         }
       }
@@ -207,6 +212,7 @@ bool ContigGraph::RemoveLowCoverage(double min_cover, int min_length) {
       if (current.coverage() < min_cover) {
         is_changed = true;
         current.status().SetDeadFlag();
+        SetModified();
       }
     }
   }
@@ -219,10 +225,37 @@ bool ContigGraph::RemoveLowCoverage(double min_cover, int min_length) {
 }
 
 void ContigGraph::MergeSimplePaths() {
+  if (paths_merged_) return;
+
   deque<Sequence> contigs;
   deque<ContigInfo> contig_infos;
   Assemble(contigs, contig_infos);
-  Initialize(contigs, contig_infos);
+
+  if (edges_fresh_ && IsMerged(contigs)) {
+    paths_merged_ = true;
+  } else {
+    Initialize(contigs, contig_infos);
+  }
+}
+
+/**
+ * @param contigs the output of Assemble()
+ * @return whether a graph made of `contigs` would be the same as this one
+ */
+bool ContigGraph::IsMerged(const deque<Sequence> &contigs) const {
+  if (contigs.size() != vertices_.size()) return false;
+
+  for (size_t i = 0; i < vertices_.size(); ++i) {
+    const Sequence &contig = vertices_[i].contig();
+    if (contig != contigs[i]) return false;
+    // Assemble() clears the k-mer size of palindromes
+    if (contig.size() == kmer_size_ && vertices_[i].kmer_size() != 0 &&
+        contig.IsPalindrome()) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 int64_t ContigGraph::Assemble(deque<Sequence> &contigs,
