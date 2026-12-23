@@ -28,19 +28,22 @@ int64_t HashGraph::InsertKmers(const Sequence &seq) {
   if (seq.size() < kmer_size_) return 0;
 
   IdbaKmer kmer(kmer_size_);
+  IdbaKmer rev_comp(kmer_size_);
   int length = 0;
   int64_t num_kmers = 0;
   for (uint64_t i = 0; i < seq.size(); ++i) {
     kmer.ShiftAppend(seq[i]);
+    rev_comp.ShiftPreappend(3 - seq[i]);
     length = (seq[i] < 4) ? length + 1 : 0;
 
     if (length < (int)kmer_size_) continue;
 
-    IdbaKmer key = kmer.unique_format();
+    const bool is_reverse = rev_comp < kmer;
+    const IdbaKmer &key = is_reverse ? rev_comp : kmer;
     HashGraphVertex &vertex =
         vertex_table_.find_or_insert(HashGraphVertex(key));
     vertex.count() += 1;
-    HashGraphVertexAdaptor adaptor(&vertex, kmer != key);
+    HashGraphVertexAdaptor adaptor(&vertex, is_reverse);
 
     if (length > (int)kmer_size_ && seq[i - kmer_size_] < 4)
       adaptor.in_edges().Add(3 - seq[i - kmer_size_]);
@@ -57,19 +60,22 @@ int64_t HashGraph::InsertUncountKmers(const Sequence &seq) {
   if (seq.size() < kmer_size_) return 0;
 
   IdbaKmer kmer(kmer_size_);
+  IdbaKmer rev_comp(kmer_size_);
   int length = 0;
   int64_t num_kmers = 0;
   for (uint64_t i = 0; i < seq.size(); ++i) {
     kmer.ShiftAppend(seq[i]);
+    rev_comp.ShiftPreappend(3 - seq[i]);
     length = (seq[i] < 4) ? length + 1 : 0;
 
     if (length < (int)kmer_size_) continue;
 
-    IdbaKmer key = kmer.unique_format();
+    const bool is_reverse = rev_comp < kmer;
+    const IdbaKmer &key = is_reverse ? rev_comp : kmer;
 
     HashGraphVertex &vertex =
         vertex_table_.find_or_insert(HashGraphVertex(key));
-    HashGraphVertexAdaptor adaptor(&vertex, kmer != key);
+    HashGraphVertexAdaptor adaptor(&vertex, is_reverse);
 
     if (length > (int)kmer_size_ && seq[i - kmer_size_] < 4)
       adaptor.in_edges().Add(3 - seq[i - kmer_size_]);
@@ -106,22 +112,33 @@ void HashGraph::AssembleFunc::operator()(HashGraphVertex &vertex) {
       // appending never changes the first kmer; the last one is `current`
       const IdbaKmer first_kmer =
           contig_builder.contig().GetIdbaKmer(0, hash_graph_->kmer_size_);
+      IdbaKmer kmer = current.kmer();
+      IdbaKmer rev_comp = kmer;
+      rev_comp.ReverseComplement();
 
-      while (true) {
-        HashGraphVertexAdaptor next;
-        if (!hash_graph_->GetNextVertexAdaptor(current, next)) break;
+      while (current.out_edges().size() == 1) {
+        const uint8_t base = bit_operation::BitToIndex(current.out_edges());
+        IdbaKmer next_kmer = kmer;
+        IdbaKmer next_rc = rev_comp;
+        next_kmer.ShiftAppend(base);
+        next_rc.ShiftPreappend(3 - base);
 
-        const IdbaKmer next_kmer = next.kmer();
-        IdbaKmer next_rc = next_kmer;
-        next_rc.ReverseComplement();
-        if (current.kmer() == next_rc) break;
+        if (next_kmer == next_rc) break;  // palindrome
+
+        HashGraphVertexAdaptor next =
+            hash_graph_->FindVertexAdaptor(next_kmer, next_rc);
+        if (next.in_edges().size() != 1) break;
+
+        if (kmer == next_rc) break;
 
         if (first_kmer == next_kmer) return;
 
         if (!next.status().LockPreempt(0)) return;
 
-        contig_builder.Append(next);
+        contig_builder.Append(next, base);
         current = next;
+        kmer = next_kmer;
+        rev_comp = next_rc;
       }
 
       contig_builder.ReverseComplement();

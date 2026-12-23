@@ -48,8 +48,7 @@ void LaunchIDBA(const std::deque<Sequence> &reads, const Sequence &contig_end,
     for (auto &read : reads) {
       if (read.size() < kmer_size) continue;
 
-      const Sequence seq(read);
-      hash_graph.InsertKmers(seq);
+      hash_graph.InsertKmers(read);
     }
 
     auto histgram = hash_graph.coverage_histgram();

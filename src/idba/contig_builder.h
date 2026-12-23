@@ -36,11 +36,19 @@ class ContigBuilder {
       contig_info_.counts_.resize(1);
       contig_info_.counts_[0] = x.count();
     } else {
-      contig_ += x.kmer()[x.kmer().size() - 1];
-      contig_info_.out_edges_ = x.out_edges();
-      contig_info_.kmer_count_ += x.count();
-      contig_info_.counts_.push_back(x.count());
+      Append(x, x.kmer()[x.kmer().size() - 1]);
     }
+  }
+
+  /**
+   * Append a vertex to a non-empty contig
+   * @param base the last base of the k-mer of the vertex
+   */
+  void Append(HashGraphVertexAdaptor x, uint8_t base) {
+    contig_ += base;
+    contig_info_.out_edges_ = x.out_edges();
+    contig_info_.kmer_count_ += x.count();
+    contig_info_.counts_.push_back(x.count());
   }
 
   void Append(ContigGraphVertexAdaptor x, int d) {

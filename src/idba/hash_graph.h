@@ -35,12 +35,15 @@ class HashGraph {
   explicit HashGraph(uint32_t kmer_size = 0) { set_kmer_size(kmer_size); }
   ~HashGraph() {}
 
-  HashGraphVertexAdaptor FindVertexAdaptor(const IdbaKmer &kmer) {
-    IdbaKmer key = kmer.unique_format();
-    auto p = vertex_table_.find(key);
-    return ((p != vertex_table_.end())
-                ? HashGraphVertexAdaptor(&*p, kmer != key)
-                : HashGraphVertexAdaptor(NULL));
+  /**
+   * @param rev_comp the reverse complement of kmer
+   */
+  HashGraphVertexAdaptor FindVertexAdaptor(const IdbaKmer &kmer,
+                                           const IdbaKmer &rev_comp) {
+    const bool is_reverse = rev_comp < kmer;
+    auto p = vertex_table_.find(is_reverse ? rev_comp : kmer);
+    return ((p != vertex_table_.end()) ? HashGraphVertexAdaptor(&*p, is_reverse)
+                                       : HashGraphVertexAdaptor(NULL));
   }
 
   int64_t InsertKmers(const Sequence &seq);
@@ -83,17 +86,6 @@ class HashGraph {
   HashGraph(const HashGraph &);
   const HashGraph &operator=(const HashGraph &);
 #endif
-
-  bool GetNextVertexAdaptor(const HashGraphVertexAdaptor &current,
-                            HashGraphVertexAdaptor &next) {
-    if (current.out_edges().size() != 1) return false;
-
-    IdbaKmer kmer = current.kmer();
-    kmer.ShiftAppend(bit_operation::BitToIndex(current.out_edges()));
-    next = FindVertexAdaptor(kmer);
-
-    return !kmer.IsPalindrome() && next.in_edges().size() == 1;
-  }
 
   class ClearStatusFunc {
    public:
