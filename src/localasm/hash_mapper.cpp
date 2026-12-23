@@ -47,6 +47,28 @@ inline uint32_t GetWord(const uint32_t *first_word, uint32_t first_shift,
   return ret;
 }
 
+/** The two strands of a seed, updated base by base */
+class RollingSeed {
+ public:
+  explicit RollingSeed(unsigned k)
+      : mask_(~uint64_t{0} >> (64 - 2 * k)), top_shift_(2 * (k - 1)) {}
+
+  void Append(uint8_t base) {
+    forward_ = ((forward_ << 2) | base) & mask_;
+    reverse_ = (reverse_ >> 2) | (uint64_t(3 - base) << top_shift_);
+  }
+
+  /** @return 0 if the forward strand is the canonical one */
+  uint8_t strand() const { return forward_ <= reverse_ ? 0 : 1; }
+  uint64_t canonical() const { return std::min(forward_, reverse_); }
+
+ private:
+  uint64_t mask_;
+  unsigned top_shift_;
+  uint64_t forward_{0};
+  uint64_t reverse_{0};
+};
+
 inline int Mismatch(uint32_t x, uint32_t y) {
   x ^= y;
   x |= x >> 1;
@@ -82,7 +104,7 @@ void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
   index_.reserve(n_kmers);
 
   struct SeedEntry {
-    TKmer kmer;
+    TSeed seed;
     uint64_t offset;
   };
   const int num_threads = omp_get_max_threads();
@@ -111,25 +133,26 @@ void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
       int tid = omp_get_thread_num();
       auto &local_entries = thread_entries[tid];
       local_entries.clear();
-      TKmer key;
 #pragma omp for schedule(static)
       for (size_t i = chunk_begin; i < chunk_end; ++i) {
         auto contig_view = refseq_.GetSeqView(i);
-        for (int j = 0, len = contig_view.length(); j + seed_kmer_size <= len;
-             j += sparsity) {
-          auto ptr_and_offset = contig_view.raw_address(j);
-          key.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second,
-                          seed_kmer_size);
-          auto kmer = key.unique_format(seed_kmer_size);
-          auto offset = EncodeContigOffset(contig_view.id(), j, key != kmer);
-          local_entries.push_back(SeedEntry{kmer, offset});
+        RollingSeed seed(seed_kmer_size);
+        for (int j = 0, next = 0, len = contig_view.length(); j < len; ++j) {
+          seed.Append(contig_view.base_at(j));
+          const int begin = j - seed_kmer_size + 1;
+          if (begin == next) {
+            auto offset =
+                EncodeContigOffset(contig_view.id(), begin, seed.strand());
+            local_entries.push_back(SeedEntry{seed.canonical(), offset});
+            next += sparsity;
+          }
         }
       }
     }
 
     for (int t = 0; t < num_threads; ++t) {
       for (const auto &entry : thread_entries[t]) {
-        auto res = index_.emplace(entry.kmer, entry.offset);
+        auto res = index_.emplace(entry.seed, entry.offset);
         if (!res.second) {
           res.first->second |= 1ULL << 63;
         }
@@ -193,42 +216,36 @@ MappingRecord HashMapper::TryMap(const SeqPackage::SeqView &seq_view) const {
   auto ptr_and_offset = seq_view.raw_address();
   const uint32_t *seq_ptr = ptr_and_offset.first;
   const unsigned seq_shift = ptr_and_offset.second;
-  TKmer kmer_f(seq_ptr, seq_shift, seed_kmer_size_);
-  TKmer kmer_r = kmer_f;
-  kmer_r.ReverseComplement(seed_kmer_size_);
+  RollingSeed seed(seed_kmer_size_);
+  for (int i = 0; i + 1 < seed_kmer_size_; ++i) {
+    seed.Append(SeqPackage::TVector::at(seq_ptr, seq_shift + i));
+  }
 
   static const int kPrefetchDist = 8;
   struct SeedSlot {
-    TKmer kmer;
+    TSeed seed;
     size_t hash;
     uint8_t strand;
     int pos;
   };
   SeedSlot ring[kPrefetchDist];
-  const KmerHash hash_fn = index_.hash_function();
   const int total_seeds = len - seed_kmer_size_ + 1;
   const int warmup = std::min(kPrefetchDist, total_seeds);
 
   auto fill_slot = [&](int s_idx) {
     int i = seed_kmer_size_ - 1 + s_idx;
-    if (s_idx > 0) {
-      uint8_t ch = static_cast<uint8_t>(
-          SeqPackage::TVector::at(seq_ptr, seq_shift + i));
-      kmer_f.ShiftAppend(ch, seed_kmer_size_);
-      kmer_r.ShiftPreappend(3 - ch, seed_kmer_size_);
-    }
-    uint8_t query_strand = kmer_f.cmp(kmer_r, seed_kmer_size_) <= 0 ? 0 : 1;
+    seed.Append(SeqPackage::TVector::at(seq_ptr, seq_shift + i));
     SeedSlot &slot = ring[s_idx & (kPrefetchDist - 1)];
-    slot.kmer = (query_strand == 0 ? kmer_f : kmer_r);
-    slot.hash = phmap::phmap_mix<sizeof(size_t)>()(hash_fn(slot.kmer));
-    slot.strand = query_strand;
+    slot.seed = seed.canonical();
+    slot.hash = phmap::phmap_mix<sizeof(size_t)>()(SeedHash()(slot.seed));
+    slot.strand = seed.strand();
     slot.pos = i;
     index_.prefetch_hash(slot.hash);
   };
 
   auto consume_slot = [&](int s_idx) {
     const SeedSlot &slot = ring[s_idx & (kPrefetchDist - 1)];
-    auto iter = index_.find(slot.kmer, slot.hash);
+    auto iter = index_.find(slot.seed, slot.hash);
 
     if (iter == index_.end() || (iter->second >> 63) != 0) {
       return;
