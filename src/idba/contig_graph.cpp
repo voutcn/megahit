@@ -60,9 +60,12 @@ void ContigGraph::RefreshEdges() {
     for (int strand = 0; strand < 2; ++strand) {
       ContigGraphVertexAdaptor current(&vertices_[i], strand);
 
+      if (current.out_edges().empty()) continue;
+      const IdbaKmer end_kmer = current.end_kmer(kmer_size_);
+
       for (int x = 0; x < 4; ++x) {
         if (current.out_edges()[x]) {
-          IdbaKmer kmer = current.end_kmer(kmer_size_);
+          IdbaKmer kmer = end_kmer;
           kmer.ShiftAppend(x);
           if (FindVertexAdaptorByBeginIdbaKmer(kmer).is_null())
             current.out_edges().Remove(x);

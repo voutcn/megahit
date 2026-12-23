@@ -155,6 +155,11 @@ class IdbaKmer {
         (data_[index >> 5] & ~(3ULL << offset)) | (uint64_t(ch) << offset);
   }
 
+  /**
+   * Set 32 bases at once. The word must have been zero
+   */
+  void set_word(uint32_t index, uint64_t word) { data_[index] |= word; }
+
   void swap(IdbaKmer &kmer) {
     if (this != &kmer) {
       for (unsigned i = 0; i < kNumUint64; ++i)
