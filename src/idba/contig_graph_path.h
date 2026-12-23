@@ -12,7 +12,7 @@
 
 #include <stdint.h>
 
-#include <deque>
+#include <vector>
 
 #include "idba/contig_builder.h"
 #include "idba/contig_graph_vertex.h"
@@ -132,12 +132,12 @@ class ContigGraphPath {
     distances_.clear();
   }
 
-  std::deque<int> &distances() { return distances_; }
-  const std::deque<int> &distances() const { return distances_; }
+  std::vector<int> &distances() { return distances_; }
+  const std::vector<int> &distances() const { return distances_; }
 
  private:
-  std::deque<ContigGraphVertexAdaptor> vertices_;
-  std::deque<int> distances_;
+  std::vector<ContigGraphVertexAdaptor> vertices_;
+  std::vector<int> distances_;
 };
 
 namespace std {
