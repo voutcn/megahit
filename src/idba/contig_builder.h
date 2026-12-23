@@ -33,8 +33,6 @@ class ContigBuilder {
       contig_info_.out_edges_ = x.out_edges();
       contig_info_.kmer_size_ = x.kmer().size();
       contig_info_.kmer_count_ = x.count();
-      contig_info_.counts_.resize(1);
-      contig_info_.counts_[0] = x.count();
     } else {
       Append(x, x.kmer()[x.kmer().size() - 1]);
     }
@@ -48,7 +46,6 @@ class ContigBuilder {
     contig_ += base;
     contig_info_.out_edges_ = x.out_edges();
     contig_info_.kmer_count_ += x.count();
-    contig_info_.counts_.push_back(x.count());
   }
 
   void Append(ContigGraphVertexAdaptor x, int d) {
@@ -58,38 +55,16 @@ class ContigBuilder {
       contig_info_.out_edges_ = x.out_edges();
       contig_info_.kmer_size_ = x.kmer_size();
       contig_info_.kmer_count_ = x.kmer_count();
-      contig_info_.counts_ = x.counts();
     } else {
       if (d <= 0) {
         contig_.Append(x.contig(), std::min(-d, (int)x.contig_size()));
         contig_info_.out_edges_ = x.out_edges();
         contig_info_.kmer_count_ += x.kmer_count();
-        SequenceCount counts = x.counts();
-        {
-          int start = std::min(-d - (int)contig_info_.kmer_size_ + 1,
-                               (int)counts.size());
-          contig_info_.counts_.insert(
-            contig_info_.counts_.end(),
-            counts.begin() + start,
-            counts.end()
-          );
-        }
       } else {
         contig_.Append(d, 4);
         contig_.Append(x.contig());
         contig_info_.out_edges_ = x.out_edges();
         contig_info_.kmer_count_ += x.kmer_count();
-        contig_info_.counts_.insert(
-          contig_info_.counts_.end(),
-          d, 0
-        );
-
-        const SequenceCount &more = x.counts();
-        contig_info_.counts_.insert(
-          contig_info_.counts_.end(),
-          more.begin(),
-          more.end()
-        );
       }
     }
   }
