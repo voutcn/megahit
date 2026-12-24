@@ -402,11 +402,86 @@ class SDBG {
    * return that one;
    * otherwise -1
    */
+  int UniqueNextEdgeStatus(uint64_t edge_id, uint64_t *next_edge) const {
+    int status =
+        ComputeOutgoings<kFlagWriteOut | kFlagMustEq1>(edge_id, next_edge);
+    if (status != 1) {
+      *next_edge = kNullID;
+    }
+    return status;
+  }
+  int UniquePrevEdgeStatus(uint64_t edge_id, uint64_t *prev_edge) const {
+    int status =
+        ComputeIncomings<kFlagWriteOut | kFlagMustEq1>(edge_id, prev_edge);
+    if (status != 1) {
+      *prev_edge = kNullID;
+    }
+    return status;
+  }
+  /**
+   * Check whether a valid edge_id is the unique valid edge in its node block
+   * (equivalent to UniqueNextEdge(prev_edge) == edge_id without Forward).
+   */
+  bool IsUniqueValidInNode(uint64_t edge_id) const {
+    assert(IsValidEdge(edge_id));
+    for (uint64_t z = edge_id; z > 0 && !IsLastOrTip(z - 1);) {
+      if (IsValidEdge(--z)) return false;
+    }
+    for (uint64_t z = edge_id; !IsLastOrTip(z) && z + 1 < size();) {
+      if (IsValidEdge(++z)) return false;
+    }
+    return true;
+  }
+  /**
+   * Check whether a valid src_edge_id with a valid target next_edge is the
+   * unique valid incoming edge of next_edge (equivalent to
+   * UniquePrevEdge(next_edge) == src_edge_id without Backward).
+   */
+  bool HasUniqueIncomingKnown(uint64_t src_edge_id) const {
+    assert(IsValidEdge(src_edge_id));
+    const uint8_t w = GetW(src_edge_id);
+    assert(w >= 1 && w <= 2 * kAlphabetSize);
+    if (w <= kAlphabetSize) {
+      const uint8_t c_plus = w + kAlphabetSize;
+      unsigned count_ones = IsLastOrTip(src_edge_id);
+      for (uint64_t y = src_edge_id + 1;
+           count_ones < kAlphabetSize + 1 && y < size(); ++y) {
+        count_ones += IsLastOrTip(y);
+        uint8_t cur_char = GetW(y);
+        if (cur_char == w) return true;
+        if (cur_char == c_plus && IsValidEdge(y)) return false;
+      }
+      return true;
+    }
+
+    const uint8_t c = w - kAlphabetSize;
+    unsigned count_ones = IsLastOrTip(src_edge_id);
+    for (uint64_t y = src_edge_id; y > 0;) {
+      --y;
+      count_ones += IsLastOrTip(y);
+      uint8_t cur_char = GetW(y);
+      if (cur_char == c) {
+        if (IsValidEdge(y)) return false;
+        break;
+      }
+      if (cur_char == w && IsValidEdge(y)) return false;
+    }
+    for (uint64_t z = src_edge_id + 1;
+         count_ones < kAlphabetSize + 1 && z < size(); ++z) {
+      count_ones += IsLastOrTip(z);
+      uint8_t cur_char = GetW(z);
+      if (cur_char == c) return true;
+      if (cur_char == w && IsValidEdge(z)) return false;
+    }
+    return true;
+  }
   uint64_t PrevSimplePathEdge(uint64_t edge_id) const {
     uint64_t prev_edge = UniquePrevEdge(edge_id);
-    if (prev_edge != kNullID && UniqueNextEdge(prev_edge) != kNullID) {
+    if (prev_edge != kNullID && IsUniqueValidInNode(edge_id)) {
+      assert(UniqueNextEdge(prev_edge) == edge_id);
       return prev_edge;
     } else {
+      assert(prev_edge == kNullID || UniqueNextEdge(prev_edge) == kNullID);
       return kNullID;
     }
   }
@@ -418,10 +493,12 @@ class SDBG {
    */
   uint64_t NextSimplePathEdge(uint64_t edge_id) const {
     uint64_t next_edge = UniqueNextEdge(edge_id);
-    if (next_edge != kNullID && UniquePrevEdge(next_edge) != kNullID) {
+    if (next_edge != kNullID && HasUniqueIncomingKnown(edge_id)) {
+      assert(UniquePrevEdge(next_edge) == edge_id);
       assert(next_edge < size());
       return next_edge;
     } else {
+      assert(next_edge == kNullID || UniquePrevEdge(next_edge) == kNullID);
       return kNullID;
     }
   }

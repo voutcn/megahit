@@ -20,6 +20,7 @@
 /* contact: Dinghua Li <dhli@cs.hku.hk> */
 
 #include "sdbg_pruning.h"
+#include <omp.h>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -34,12 +35,29 @@
 namespace sdbg_pruning {
 
 double InferMinDepth(SDBG &dbg) {
-  Histgram<mul_t> hist;
+  const int num_threads = omp_get_max_threads();
+  std::vector<std::vector<size_t>> local_hists(
+      num_threads, std::vector<size_t>(kMaxMul + 1, 0));
 
-#pragma omp parallel for
-  for (uint64_t i = 0; i < dbg.size(); ++i) {
-    if (dbg.IsValidEdge(i)) {
-      hist.insert(dbg.EdgeMultiplicity(i));
+#pragma omp parallel
+  {
+    auto &local_hist = local_hists[omp_get_thread_num()];
+#pragma omp for schedule(static)
+    for (uint64_t i = 0; i < dbg.size(); ++i) {
+      if (dbg.IsValidEdge(i)) {
+        ++local_hist[dbg.EdgeMultiplicity(i)];
+      }
+    }
+  }
+
+  Histgram<mul_t> hist;
+  for (int m = 0; m <= kMaxMul; ++m) {
+    size_t cnt = 0;
+    for (int t = 0; t < num_threads; ++t) {
+      cnt += local_hists[t][m];
+    }
+    if (cnt > 0) {
+      hist.insert(static_cast<mul_t>(m), cnt);
     }
   }
 
@@ -73,11 +91,11 @@ int64_t Trim(SDBG &dbg, int len, AtomicBitVector &ignored) {
       path.push_back(id);
 
       for (int i = 1; i < len; ++i) {
-        prev = dbg.UniquePrevEdge(cur);
-        if (prev == SDBG::kNullID) {
-          is_tip = dbg.EdgeIndegreeZero(cur);
+        int status = dbg.UniquePrevEdgeStatus(cur, &prev);
+        if (status != 1) {
+          is_tip = (status == 0);
           break;
-        } else if (dbg.UniqueNextEdge(prev) == SDBG::kNullID) {
+        } else if (!dbg.IsUniqueValidInNode(cur)) {
           is_tip = true;
           break;
         } else {
@@ -109,11 +127,11 @@ int64_t Trim(SDBG &dbg, int len, AtomicBitVector &ignored) {
       path.push_back(id);
 
       for (int i = 1; i < len; ++i) {
-        next = dbg.UniqueNextEdge(cur);
-        if (next == SDBG::kNullID) {
-          is_tip = dbg.EdgeOutdegreeZero(cur);
+        int status = dbg.UniqueNextEdgeStatus(cur, &next);
+        if (status != 1) {
+          is_tip = (status == 0);
           break;
-        } else if (dbg.UniquePrevEdge(next) == SDBG::kNullID) {
+        } else if (!dbg.HasUniqueIncomingKnown(cur)) {
           is_tip = true;
           break;
         } else {
@@ -151,7 +169,8 @@ uint64_t RemoveTips(SDBG &dbg, int max_tip_len) {
 
 #pragma omp parallel for
   for (uint64_t id = 0; id < dbg.size(); ++id) {
-    if (!dbg.EdgeIndegreeZero(id) && !dbg.EdgeOutdegreeZero(id)) {
+    if (!dbg.IsValidEdge(id) ||
+        (!dbg.EdgeIndegreeZero(id) && !dbg.EdgeOutdegreeZero(id))) {
       ignored.set(id);
     }
   }
