@@ -688,12 +688,15 @@ impl Sdbg {
 
     fn index_binary_search(&self, sequence: &[u8]) -> Option<u64> {
         let k = self.k() as usize;
-        let mut prefix = 0_usize;
-        let mut index = 0_usize;
-        while (1_usize << (index * 2)) < self.prefix_lookup.len() {
-            prefix = prefix * ALPHABET_SIZE + sequence[k - 1 - index] as usize - 1;
-            index += 1;
+        let mut prefix_width = 0_usize;
+        while (1_usize << (prefix_width * 2)) < self.prefix_lookup.len() {
+            prefix_width += 1;
         }
+        let mut prefix = 0_usize;
+        for index in 0..prefix_width.min(k) {
+            prefix = prefix * ALPHABET_SIZE + sequence[k - 1 - index] as usize - 1;
+        }
+        prefix <<= (prefix_width - prefix_width.min(k)) * 2;
         let &(mut left, mut right) = self.prefix_lookup.get(prefix)?;
         while left <= right {
             let middle = (left + right) / 2;

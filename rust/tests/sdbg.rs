@@ -174,8 +174,8 @@ fn suffixed(prefix: &Path, suffix: &str) -> PathBuf {
     path.into()
 }
 
-fn write_sdbg(prefix: &Path, records: &str, data_hex: &str) {
-    let mut metadata = format!("k 9\nwords_per_tip_label 1\nnum_buckets 65536\nnum_files 1\n");
+fn write_sdbg(prefix: &Path, k: usize, records: &str, data_hex: &str) {
+    let mut metadata = format!("k {k}\nwords_per_tip_label 1\nnum_buckets 65536\nnum_files 1\n");
     for line in records.lines() {
         metadata.push_str(line);
         metadata.push('\n');
@@ -316,7 +316,7 @@ fn metadata_sorts_records_and_recomputes_aggregates() {
 fn sdbg_loads_tips_traverses_simple_paths_and_reverse_complements() {
     let temp = TempDir::new();
     let prefix = temp.path("graph");
-    write_sdbg(&prefix, GRAPH_SDBG_RECORDS, GRAPH_SDBG_DATA);
+    write_sdbg(&prefix, 9, GRAPH_SDBG_RECORDS, GRAPH_SDBG_DATA);
     let graph = Sdbg::load_from_file(&prefix).unwrap();
     assert_eq!(graph.k(), 9);
     assert_eq!(graph.size(), 13);
@@ -452,11 +452,67 @@ fn sdbg_loads_tips_traverses_simple_paths_and_reverse_complements() {
     }
 }
 
+macro_rules! short_k_reverse_complement_fixture {
+    ($name:ident, $k:expr, $left_bucket:expr, $right_bucket:expr, $left_label:expr, $right_label:expr, $data:expr) => {
+        #[test]
+        fn $name() {
+            let temp = TempDir::new();
+            let prefix = temp.path("short-k");
+            let records = format!("{} 0 0 1 0 0\n{} 0 2 1 0 0", $left_bucket, $right_bucket);
+            write_sdbg(&prefix, $k, &records, $data);
+            let graph = Sdbg::load_from_file(&prefix).unwrap();
+            assert_eq!(graph.size(), 2);
+            assert_eq!(graph.k(), $k);
+            assert_eq!(ascii_label(&graph, 0), $left_label);
+            assert_eq!(ascii_label(&graph, 1), $right_label);
+            assert_eq!(graph.reverse_complement(0), Some(1));
+            assert_eq!(graph.reverse_complement(1), Some(0));
+        }
+    };
+}
+
+short_k_reverse_complement_fixture!(
+    short_k1_reverse_complement_uses_left_aligned_bucket_prefix,
+    1,
+    16384,
+    32768,
+    b"C",
+    b"G",
+    "12011301"
+);
+short_k_reverse_complement_fixture!(
+    short_k3_reverse_complement_uses_left_aligned_bucket_prefix,
+    3,
+    0,
+    64512,
+    b"AAA",
+    b"TTT",
+    "11011401"
+);
+short_k_reverse_complement_fixture!(
+    short_k5_reverse_complement_uses_left_aligned_bucket_prefix,
+    5,
+    21824,
+    43648,
+    b"CCCCC",
+    b"GGGGG",
+    "12011301"
+);
+short_k_reverse_complement_fixture!(
+    short_k7_reverse_complement_uses_left_aligned_bucket_prefix,
+    7,
+    21844,
+    43688,
+    b"CCCCCCC",
+    b"GGGGGGG",
+    "12011301"
+);
+
 #[test]
 fn sdbg_loads_sparse_and_full_large_multiplicities() {
     let temp = TempDir::new();
     let sparse_prefix = temp.path("sparse");
-    write_sdbg(&sparse_prefix, MIXED_SDBG_RECORDS, MIXED_SDBG_DATA);
+    write_sdbg(&sparse_prefix, 9, MIXED_SDBG_RECORDS, MIXED_SDBG_DATA);
     let sparse = Sdbg::load_from_file(&sparse_prefix).unwrap();
     assert_eq!(sparse.size(), 90);
     for (edge, multiplicity) in [
@@ -476,7 +532,7 @@ fn sdbg_loads_sparse_and_full_large_multiplicities() {
     assert_eq!(ascii_label(&sparse, 86), b"GTAACCGGT");
 
     let full_prefix = temp.path("full");
-    write_sdbg(&full_prefix, FULL_SDBG_RECORDS, FULL_SDBG_DATA);
+    write_sdbg(&full_prefix, 9, FULL_SDBG_RECORDS, FULL_SDBG_DATA);
     let full = Sdbg::load_from_file(&full_prefix).unwrap();
     assert_eq!(full.size(), 13);
     assert_eq!(full.edge_multiplicity(0), 300);
