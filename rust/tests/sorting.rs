@@ -1022,6 +1022,180 @@ fn row_producing_allocation_respects_batch_budget() {
 }
 
 #[test]
+fn mercy_read_allocation_respects_batch_budget() {
+    const CHILD: &str = "MEGAHIT_SORTING_READ_MERCY_ALLOCATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mercy_read_allocation_respects_batch_budget",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    fn fill_de_bruijn(
+        position: usize,
+        period: usize,
+        order: usize,
+        state: &mut [usize],
+        sequence: &mut Vec<u8>,
+    ) {
+        if position > order {
+            if order % period == 0 {
+                sequence.extend(state[1..=period].iter().map(|&base| b"ACGT"[base]));
+            }
+            return;
+        }
+        state[position] = state[position - period];
+        fill_de_bruijn(position + 1, period, order, state, sequence);
+        for base in state[position - period] + 1..4 {
+            state[position] = base;
+            fill_de_bruijn(position + 1, position, order, state, sequence);
+        }
+    }
+
+    const NODE_BASES: usize = 7;
+    const NODE_COUNT: usize = 1 << (2 * NODE_BASES);
+    let mut de_bruijn = Vec::new();
+    fill_de_bruijn(1, 1, NODE_BASES, &mut [0; 4 * NODE_BASES], &mut de_bruijn);
+    assert_eq!(de_bruijn.len(), NODE_COUNT);
+    de_bruijn.extend_from_slice(&de_bruijn[..NODE_BASES].to_vec());
+    let reverse = de_bruijn
+        .iter()
+        .rev()
+        .map(|&base| match base {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'T' => b'A',
+            b'G' => b'C',
+            _ => unreachable!(),
+        })
+        .collect::<Vec<_>>();
+    let mut reads = Vec::new();
+    for sequence in [&de_bruijn, &reverse] {
+        reads.push(sequence.clone());
+        reads.push(sequence.clone());
+        reads.push(sequence.clone());
+    }
+    let mut solid_next = [0_u8; NODE_COUNT];
+    for sequence in [&de_bruijn, &reverse] {
+        for start in 0..NODE_COUNT {
+            let mut node = 0_usize;
+            for offset in 0..NODE_BASES {
+                let base = b"ACGT"
+                    .iter()
+                    .position(|&base| base == sequence[start + offset])
+                    .unwrap();
+                node = (node << 2) | base;
+            }
+            let next = b"ACGT"
+                .iter()
+                .position(|&base| base == sequence[start + NODE_BASES])
+                .unwrap();
+            solid_next[node] |= 1 << next;
+        }
+    }
+    let mut state = 1_u64;
+    for _ in 0..64 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let mut node = state as usize & (NODE_COUNT - 1);
+        let mut sequence = Vec::new();
+        for position in 0..NODE_BASES {
+            sequence.push(b"ACGT"[(node >> (2 * (NODE_BASES - position - 1))) & 3]);
+        }
+        for _ in NODE_BASES..64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut base = state as usize & 3;
+            while solid_next[node] & (1 << base) != 0 {
+                base = (base + 1) & 3;
+            }
+            sequence.push(b"ACGT"[base]);
+            node = ((node << 2) | base) & (NODE_COUNT - 1);
+        }
+        reads.push(sequence.clone());
+        reads.push(sequence);
+    }
+
+    let temp = TempDir::new();
+    let library = temp.path("read-mercy-library");
+    build_library(&library, &reads);
+    drop(reads);
+    let options = Read2SdbgOptions {
+        k: 7,
+        solid_threshold: 3,
+        host_mem: 64_000_000.0,
+        n_threads: 4,
+        read_lib_file: library,
+        output_prefix: temp.path("read-mercy-rows"),
+        mem_flag: 0,
+        need_mercy: true,
+    };
+
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let count = count_read_buckets(&options).unwrap();
+    let count_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    let candidate_bytes = fs::metadata(suffixed(&options.output_prefix, ".mercy_cand.0"))
+        .unwrap()
+        .len();
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let stats = run_read(&options).unwrap();
+    let run_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    println!(
+        "read mercy allocation evidence: candidates={} rows={}/{} passes={} solid={} mercy={} auxiliary={}/{} count={}/{} run={}/{}",
+        candidate_bytes,
+        count.bucket_sizes.iter().sum::<usize>(),
+        stats.sdbg.item_count,
+        stats.memory_passes,
+        stats.solid_edges,
+        stats.mercy_edges,
+        count.auxiliary_lookup_bytes,
+        stats.sdbg.auxiliary_lookup_bytes,
+        count_peak,
+        count.estimated_peak_bytes,
+        run_peak,
+        stats.estimated_peak_bytes
+    );
+    assert!(candidate_bytes > 0);
+    assert!(count.bucket_sizes.iter().sum::<usize>() > 0);
+    assert!(stats.sdbg.item_count > 0);
+    assert!(count.parallel_workers > 1);
+    assert!(stats.parallel_workers > 1);
+    assert!(stats.memory_passes > 1);
+    assert!(count.auxiliary_lookup_bytes >= 2 * candidate_bytes as usize);
+    assert!(stats.sdbg.auxiliary_lookup_bytes >= 2 * candidate_bytes as usize);
+    assert!(
+        count.estimated_peak_bytes >= count.resident_input_bytes + count.auxiliary_lookup_bytes
+    );
+    assert!(
+        stats.estimated_peak_bytes
+            >= stats.resident_input_bytes + stats.sdbg.auxiliary_lookup_bytes
+    );
+    assert!(
+        count_peak <= count.estimated_peak_bytes + 65_536,
+        "mercy read counting measured {count_peak}, tracked {}",
+        count.estimated_peak_bytes
+    );
+    assert!(
+        run_peak <= stats.estimated_peak_bytes + 65_536,
+        "mercy read run measured {run_peak}, tracked {}",
+        stats.estimated_peak_bytes
+    );
+}
+
+#[test]
 fn mercy_sequence_count_tracks_preparation() {
     const CHILD: &str = "MEGAHIT_SORTING_MERCY_COUNT_CHILD";
     if std::env::var_os(CHILD).is_none() {

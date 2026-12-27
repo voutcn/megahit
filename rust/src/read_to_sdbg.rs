@@ -153,7 +153,7 @@ fn prepare_read_solidity(
     pool: &ThreadPool,
     activity: &ParallelActivity,
     resident_input_bytes: usize,
-) -> Result<(usize, usize, usize, usize), String> {
+) -> Result<(usize, usize, usize, usize, usize), String> {
     let mut solid_edges = 0;
     let mut stage1_passes = 1;
     let mut stage1_peak = resident_input_bytes + sorting_overhead(options.n_threads);
@@ -166,12 +166,21 @@ fn prepare_read_solidity(
     } else {
         create_mercy_files(&options.output_prefix, mercy_file_count(reads.len()))?;
     }
-    let mercy_edges = if options.need_mercy && options.solid_threshold > 1 {
+    let (mercy_edges, mercy_allocation_bytes) = if options.need_mercy && options.solid_threshold > 1
+    {
         add_mercy_edges(options, reads)?
     } else {
-        0
+        (0, 0)
     };
-    Ok((solid_edges, stage1_passes, stage1_peak, mercy_edges))
+    stage1_peak = stage1_peak
+        .max(resident_input_bytes + sorting_overhead(options.n_threads) + mercy_allocation_bytes);
+    Ok((
+        solid_edges,
+        stage1_passes,
+        stage1_peak,
+        mercy_edges,
+        mercy_allocation_bytes,
+    ))
 }
 
 pub fn count_read_buckets(options: &Read2SdbgOptions) -> Result<BucketCountStats, String> {
@@ -184,7 +193,7 @@ pub fn count_read_buckets(options: &Read2SdbgOptions) -> Result<BucketCountStats
         .map_err(|error| error.to_string())?;
     let activity = ParallelActivity::default();
     let resident_input_bytes = reads.resident_bytes();
-    let (_, _, stage1_peak, _) =
+    let (_, _, stage1_peak, _, mercy_allocation_bytes) =
         prepare_read_solidity(options, &mut reads, &pool, &activity, resident_input_bytes)?;
     let bucket_sizes = parallel_read_bucket_sizes(options, &reads, &pool, &activity);
     let counting_peak = resident_input_bytes
@@ -196,7 +205,7 @@ pub fn count_read_buckets(options: &Read2SdbgOptions) -> Result<BucketCountStats
         parallel_workers: activity.peak(),
         resident_input_bytes,
         estimated_peak_bytes: stage1_peak.max(counting_peak),
-        auxiliary_lookup_bytes: 0,
+        auxiliary_lookup_bytes: mercy_allocation_bytes,
     })
 }
 
@@ -210,7 +219,7 @@ pub fn run(options: &Read2SdbgOptions) -> Result<Read2SdbgStats, String> {
         .map_err(|error| error.to_string())?;
     let activity = ParallelActivity::default();
     let resident_input_bytes = reads.resident_bytes();
-    let (solid_edges, stage1_passes, stage1_peak, mercy_edges) =
+    let (solid_edges, stage1_passes, stage1_peak, mercy_edges, mercy_allocation_bytes) =
         prepare_read_solidity(options, &mut reads, &pool, &activity, resident_input_bytes)?;
 
     let bucket_sizes = parallel_read_bucket_sizes(options, &reads, &pool, &activity);
@@ -234,6 +243,7 @@ pub fn run(options: &Read2SdbgOptions) -> Result<Read2SdbgStats, String> {
         writer.write_groups(groups, RowMultiplicity::GroupSize)?;
     }
     let mut sdbg = writer.finish()?;
+    sdbg.auxiliary_lookup_bytes = mercy_allocation_bytes;
     let parallel_workers = activity.peak().max(sdbg.parallel_workers);
     sdbg.parallel_workers = parallel_workers;
     let memory_passes = stage1_passes + sdbg.memory_passes;
@@ -726,9 +736,13 @@ fn write_mercy_candidate(output: &mut dyn Write, full_offset: i64, kind: u8) -> 
         .map_err(|error| error.to_string())
 }
 
-fn add_mercy_edges(options: &Read2SdbgOptions, reads: &mut PackedReads) -> Result<usize, String> {
+fn add_mercy_edges(
+    options: &Read2SdbgOptions,
+    reads: &mut PackedReads,
+) -> Result<(usize, usize), String> {
     let num_mercy_files = mercy_file_count(reads.len());
     let mut num_mercy = 0;
+    let mut allocation_peak = 0;
     for file_id in 0..num_mercy_files {
         let path = suffixed_path(&options.output_prefix, &format!(".mercy_cand.{file_id}"));
         let mut file = File::open(path).map_err(|error| error.to_string())?;
@@ -743,6 +757,8 @@ fn add_mercy_edges(options: &Read2SdbgOptions, reads: &mut PackedReads) -> Resul
             .map(|record| u64::from_le_bytes(record.try_into().unwrap()))
             .collect::<Vec<_>>();
         candidates.sort_unstable();
+        let file_allocations = bytes.capacity() + candidates.capacity() * size_of::<u64>();
+        allocation_peak = allocation_peak.max(file_allocations);
         let mut index = 0;
         while index < candidates.len() {
             let absolute = (candidates[index] >> 2) as usize;
@@ -758,6 +774,11 @@ fn add_mercy_edges(options: &Read2SdbgOptions, reads: &mut PackedReads) -> Resul
             let mut no_in = vec![false; read_len];
             let mut no_out = vec![false; read_len];
             let mut has_solid_kmer = vec![false; read_len];
+            allocation_peak = allocation_peak.max(
+                file_allocations
+                    + (no_in.capacity() + no_out.capacity() + has_solid_kmer.capacity())
+                        * size_of::<bool>(),
+            );
             let mut first_zero_out = read_len + 1;
             let mut last_zero_in = None;
             for &candidate in &candidates[index..end] {
@@ -805,7 +826,7 @@ fn add_mercy_edges(options: &Read2SdbgOptions, reads: &mut PackedReads) -> Resul
             }
         }
     }
-    Ok(num_mercy)
+    Ok((num_mercy, allocation_peak))
 }
 
 fn add_read_rows(
