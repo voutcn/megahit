@@ -1,8 +1,8 @@
 use megahit::iterate::{IterateOptions, run as run_iteration};
 use megahit::read_lib::SequenceLibCollection;
-use megahit::read_to_sdbg::{Read2SdbgOptions, run as run_read};
+use megahit::read_to_sdbg::{Read2SdbgOptions, count_read_buckets, run as run_read};
 use megahit::sdbg::MAX_MULTIPLICITY;
-use megahit::seq_to_sdbg::{Seq2SdbgOptions, run as run_seq};
+use megahit::seq_to_sdbg::{Seq2SdbgOptions, count_sequence_buckets, run as run_seq};
 use megahit::sequence::parse_fastx;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
@@ -863,6 +863,154 @@ fn measured_allocation_tracks_packed_inputs() {
         read_stats.estimated_peak_bytes,
         seq_peak,
         seq_stats.estimated_peak_bytes
+    );
+}
+
+#[test]
+fn row_producing_allocation_respects_batch_budget() {
+    const CHILD: &str = "MEGAHIT_SORTING_ROW_ALLOCATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "row_producing_allocation_respects_batch_budget",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    let mut unique = Vec::new();
+    for index in 0..32_u64 {
+        let mut state = index + 1;
+        let mut sequence = Vec::new();
+        for _ in 0..1000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            sequence.push(b"ACGT"[(state & 3) as usize]);
+        }
+        unique.push(sequence);
+    }
+    let reads = unique
+        .iter()
+        .flat_map(|sequence| [sequence.clone(), sequence.clone()])
+        .collect::<Vec<_>>();
+    let temp = TempDir::new();
+    let library = temp.path("row-library");
+    build_library(&library, &reads);
+
+    const HOST_MEM: f64 = 16_000_000.0;
+    let read_options = Read2SdbgOptions {
+        k: 9,
+        solid_threshold: 2,
+        host_mem: HOST_MEM,
+        n_threads: 4,
+        read_lib_file: library,
+        output_prefix: temp.path("read-rows"),
+        mem_flag: 0,
+        need_mercy: false,
+    };
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let read_count = count_read_buckets(&read_options).unwrap();
+    let read_count_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert!(read_count.parallel_workers > 1);
+    assert!(
+        read_count_peak <= read_count.estimated_peak_bytes + 65_536,
+        "read counting measured {read_count_peak}, tracked {}",
+        read_count.estimated_peak_bytes
+    );
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let read_stats = run_read(&read_options).unwrap();
+    let read_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert!(read_stats.memory_passes > 1);
+    assert!(
+        read_peak <= read_stats.estimated_peak_bytes + 65_536,
+        "read measured {read_peak}, tracked {}",
+        read_stats.estimated_peak_bytes
+    );
+    assert!(
+        (read_peak as f64) <= HOST_MEM,
+        "read measured {read_peak}, host memory {HOST_MEM}"
+    );
+
+    let records = unique
+        .iter()
+        .enumerate()
+        .flat_map(|(index, sequence)| {
+            let name = format!("row-{index}");
+            let sequence = String::from_utf8(sequence.clone()).unwrap();
+            [
+                (
+                    name.clone(),
+                    sequence.clone(),
+                    "flag=0 multi=2.0".to_string(),
+                ),
+                (name, sequence, "flag=0 multi=2.0".to_string()),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let contig_refs = records
+        .iter()
+        .map(|(name, sequence, comment)| (name.as_str(), sequence.as_str(), comment.as_str()))
+        .collect::<Vec<_>>();
+    let contigs = temp.path("row-contigs.fa");
+    write_contigs(&contigs, &contig_refs);
+    let bubbles = temp.path("row-bubbles.fa");
+    write_contigs(&bubbles, &[]);
+    let seq_options = Seq2SdbgOptions {
+        host_mem: HOST_MEM,
+        n_threads: 4,
+        k: 9,
+        contig: contigs,
+        bubble_seq: bubbles,
+        output_prefix: temp.path("seq-rows"),
+        mem_flag: 0,
+        ..Default::default()
+    };
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let seq_count = count_sequence_buckets(&seq_options).unwrap();
+    let seq_count_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert!(seq_count.parallel_workers > 1);
+    assert!(
+        seq_count_peak <= seq_count.estimated_peak_bytes + 65_536,
+        "sequence counting measured {seq_count_peak}, tracked {}",
+        seq_count.estimated_peak_bytes
+    );
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let seq_stats = run_seq(&seq_options).unwrap();
+    let seq_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert!(seq_stats.memory_passes > 1);
+    assert!(
+        seq_peak <= seq_stats.estimated_peak_bytes + 65_536,
+        "sequence measured {seq_peak}, tracked {}",
+        seq_stats.estimated_peak_bytes
+    );
+    assert!(
+        (seq_peak as f64) <= HOST_MEM,
+        "sequence measured {seq_peak}, host memory {HOST_MEM}"
+    );
+    println!(
+        "row allocation evidence: read count={}/{} peak={}/{} seq count={}/{} peak={}/{} passes={}/{}",
+        read_count_peak,
+        read_count.estimated_peak_bytes,
+        read_peak,
+        read_stats.estimated_peak_bytes,
+        seq_count_peak,
+        seq_count.estimated_peak_bytes,
+        seq_peak,
+        seq_stats.estimated_peak_bytes,
+        read_stats.memory_passes,
+        seq_stats.memory_passes
     );
 }
 

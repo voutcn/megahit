@@ -103,6 +103,14 @@ pub struct SdbgBuildStats {
     pub auxiliary_lookup_bytes: usize,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BucketCountStats {
+    pub bucket_sizes: Vec<usize>,
+    pub parallel_workers: usize,
+    pub resident_input_bytes: usize,
+    pub estimated_peak_bytes: usize,
+}
+
 #[derive(Clone, Debug)]
 struct SequenceRecord {
     sequence: Vec<u8>,
@@ -138,6 +146,65 @@ pub fn run(options: &Seq2SdbgOptions) -> Result<SdbgBuildStats, String> {
         .build()
         .map_err(|error| error.to_string())?;
     let activity = ParallelActivity::default();
+    let (sequences, mercy_edges, auxiliary_lookup_bytes) =
+        prepare_sequences(options, &pool, &activity)?;
+    let resident_input_bytes = sequence_resident_bytes(&sequences);
+    let bucket_sizes = parallel_sequence_bucket_sizes(&sequences, options.k, &pool, &activity);
+    let row_bytes = estimated_row_bytes::<BwtRow>(options.k);
+    let memory_for_data = resident_input_bytes + sorting_overhead(options.n_threads);
+    let batches = bounded_bucket_batches(
+        &bucket_sizes,
+        options.host_mem,
+        options.mem_flag,
+        options.n_threads,
+        3 * row_bytes,
+        memory_for_data,
+    );
+    let batch_peak = resident_input_bytes
+        + sorting_overhead(options.n_threads)
+        + 3 * largest_batch(&batches, &bucket_sizes) * row_bytes;
+    let mut writer = SdbgWriter::new(&options.output_prefix, options.k, options.n_threads)?;
+    for batch in batches {
+        let selected = selection_table(&batch);
+        let groups = parallel_sequence_groups(&sequences, options.k, &pool, &activity, &selected);
+        writer.write_groups(groups, RowMultiplicity::Maximum)?;
+    }
+    let mut stats = writer.finish()?;
+    stats.mercy_edges = mercy_edges;
+    stats.parallel_workers = stats.parallel_workers.max(activity.peak());
+    stats.resident_input_bytes = resident_input_bytes;
+    stats.estimated_peak_bytes = batch_peak
+        .max(resident_input_bytes + auxiliary_lookup_bytes + sorting_overhead(options.n_threads));
+    stats.auxiliary_lookup_bytes = auxiliary_lookup_bytes;
+    Ok(stats)
+}
+
+pub fn count_sequence_buckets(options: &Seq2SdbgOptions) -> Result<BucketCountStats, String> {
+    validate(options)?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(options.n_threads)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let activity = ParallelActivity::default();
+    let (sequences, _, _) = prepare_sequences(options, &pool, &activity)?;
+    let resident_input_bytes = sequence_resident_bytes(&sequences);
+    let bucket_sizes = parallel_sequence_bucket_sizes(&sequences, options.k, &pool, &activity);
+    Ok(BucketCountStats {
+        bucket_sizes: bucket_sizes.to_vec(),
+        parallel_workers: activity.peak(),
+        resident_input_bytes,
+        estimated_peak_bytes: resident_input_bytes
+            + 3 * NUM_BUCKETS * size_of::<usize>()
+            + options.n_threads.max(1) * 131_072
+            + 65_536,
+    })
+}
+
+fn prepare_sequences(
+    options: &Seq2SdbgOptions,
+    pool: &ThreadPool,
+    activity: &ParallelActivity,
+) -> Result<(Vec<SequenceRecord>, usize, usize), String> {
     let mut sequences = Vec::new();
     if !options.input_prefix.as_os_str().is_empty() {
         sequences = read_edges(&options.input_prefix)?;
@@ -207,40 +274,15 @@ pub fn run(options: &Seq2SdbgOptions) -> Result<SdbgBuildStats, String> {
             true,
         )?);
     }
+    Ok((sequences, mercy_edges, auxiliary_lookup_bytes))
+}
 
-    let resident_input_bytes = sequences.capacity() * size_of::<SequenceRecord>()
+fn sequence_resident_bytes(sequences: &Vec<SequenceRecord>) -> usize {
+    sequences.capacity() * size_of::<SequenceRecord>()
         + sequences
             .iter()
             .map(|record| record.sequence.capacity())
-            .sum::<usize>();
-    let bucket_sizes = parallel_sequence_bucket_sizes(&sequences, options.k, &pool, &activity);
-    let row_bytes = estimated_row_bytes::<BwtRow>(options.k);
-    let memory_for_data = resident_input_bytes + sorting_overhead(options.n_threads);
-    let batches = bounded_bucket_batches(
-        &bucket_sizes,
-        options.host_mem,
-        options.mem_flag,
-        options.n_threads,
-        2 * row_bytes,
-        memory_for_data,
-    );
-    let batch_peak = resident_input_bytes
-        + sorting_overhead(options.n_threads)
-        + 2 * largest_batch(&batches, &bucket_sizes) * row_bytes;
-    let mut writer = SdbgWriter::new(&options.output_prefix, options.k, options.n_threads)?;
-    for batch in batches {
-        let selected = selection_table(&batch);
-        let groups = parallel_sequence_groups(&sequences, options.k, &pool, &activity, &selected);
-        writer.write_groups(groups, RowMultiplicity::Maximum)?;
-    }
-    let mut stats = writer.finish()?;
-    stats.mercy_edges = mercy_edges;
-    stats.parallel_workers = stats.parallel_workers.max(activity.peak());
-    stats.resident_input_bytes = resident_input_bytes;
-    stats.estimated_peak_bytes = batch_peak
-        .max(resident_input_bytes + auxiliary_lookup_bytes + sorting_overhead(options.n_threads));
-    stats.auxiliary_lookup_bytes = auxiliary_lookup_bytes;
-    Ok(stats)
+            .sum::<usize>()
 }
 
 fn mercy_for_candidate(
@@ -294,27 +336,22 @@ fn parallel_sequence_bucket_sizes(
     pool: &ThreadPool,
     activity: &ParallelActivity,
 ) -> [usize; NUM_BUCKETS] {
+    let counts = (0..NUM_BUCKETS)
+        .map(|_| AtomicUsize::new(0))
+        .collect::<Vec<_>>();
+    pool.install(|| {
+        (0..sequences.len())
+            .into_par_iter()
+            .for_each(|sequence_id| {
+                let _active = activity.enter();
+                for_each_sequence_row_at(sequences, sequence_id, k, |s, _| {
+                    counts[bucket_for(&s)].fetch_add(1, Ordering::Relaxed);
+                });
+            });
+    });
     let mut sizes = [0_usize; NUM_BUCKETS];
-    for chunk_start in (0..sequences.len()).step_by(SEQUENCE_CHUNK) {
-        let end = (chunk_start + SEQUENCE_CHUNK).min(sequences.len());
-        let partials = pool.install(|| {
-            (chunk_start..end)
-                .into_par_iter()
-                .map(|sequence_id| {
-                    let _active = activity.enter();
-                    let mut local = BTreeMap::<usize, usize>::new();
-                    for_each_sequence_row_at(sequences, sequence_id, k, |s, _| {
-                        *local.entry(bucket_for(&s)).or_default() += 1;
-                    });
-                    local
-                })
-                .collect::<Vec<_>>()
-        });
-        for local in partials {
-            for (bucket, count) in local {
-                sizes[bucket] += count;
-            }
-        }
+    for (bucket, count) in counts.iter().enumerate() {
+        sizes[bucket] = count.load(Ordering::Relaxed);
     }
     sizes
 }
@@ -334,10 +371,10 @@ fn parallel_sequence_groups(
                 .into_par_iter()
                 .map(|sequence_id| {
                     let _active = activity.enter();
-                    let mut local = BTreeMap::<Vec<u8>, Vec<BwtRow>>::new();
+                    let mut local = Vec::new();
                     for_each_sequence_row_at(sequences, sequence_id, k, |s, row| {
                         if selected[bucket_for(&s)] {
-                            local.entry(s).or_default().push(row);
+                            local.push((s, row));
                         }
                     });
                     local
@@ -345,8 +382,8 @@ fn parallel_sequence_groups(
                 .collect::<Vec<_>>()
         });
         for local in partials {
-            for (s, mut rows) in local {
-                groups.entry(s).or_default().append(&mut rows);
+            for (s, row) in local {
+                groups.entry(s).or_default().push(row);
             }
         }
     }
@@ -354,13 +391,14 @@ fn parallel_sequence_groups(
 }
 
 fn sorting_overhead(n_threads: usize) -> usize {
-    NUM_BUCKETS * (size_of::<usize>() + size_of::<SdbgBucketRecord>())
+    3 * NUM_BUCKETS * size_of::<usize>()
+        + NUM_BUCKETS * size_of::<SdbgBucketRecord>()
         + n_threads.max(1) * 131_072
         + 65_536
 }
 
 fn estimated_row_bytes<T>(k: usize) -> usize {
-    2 * size_of::<T>() + 2 * k + 512
+    3 * size_of::<T>() + 3 * k + 768
 }
 
 fn largest_batch(batches: &[Vec<usize>], bucket_sizes: &[usize; NUM_BUCKETS]) -> usize {

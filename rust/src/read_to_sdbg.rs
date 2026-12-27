@@ -2,8 +2,8 @@ use crate::MAX_K;
 use crate::read_lib::{SequenceLib, SequenceLibCollection};
 use crate::sdbg::{MAX_MULTIPLICITY, SdbgBucketRecord};
 use crate::seq_to_sdbg::{
-    BwtRow, NUM_BUCKETS, ParallelActivity, RowMultiplicity, SdbgBuildStats, SdbgWriter,
-    bounded_bucket_batches, bucket_for, reverse_complement, suffixed_path,
+    BucketCountStats, BwtRow, NUM_BUCKETS, ParallelActivity, RowMultiplicity, SdbgBuildStats,
+    SdbgWriter, bounded_bucket_batches, bucket_for, reverse_complement, suffixed_path,
 };
 use rayon::ThreadPool;
 use rayon::prelude::*;
@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SENTINEL: u8 = 4;
 const READ_CHUNK: usize = 64;
@@ -146,6 +147,28 @@ impl PackedReads {
     }
 }
 
+pub fn count_read_buckets(options: &Read2SdbgOptions) -> Result<BucketCountStats, String> {
+    validate(options)?;
+    let collection = SequenceLibCollection::read(&options.read_lib_file)?;
+    let reads = PackedReads::new(collection, options.solid_threshold);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(options.n_threads)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let activity = ParallelActivity::default();
+    let resident_input_bytes = reads.resident_bytes();
+    let bucket_sizes = parallel_read_bucket_sizes(options, &reads, &pool, &activity);
+    Ok(BucketCountStats {
+        bucket_sizes: bucket_sizes.to_vec(),
+        parallel_workers: activity.peak(),
+        resident_input_bytes,
+        estimated_peak_bytes: resident_input_bytes
+            + 3 * NUM_BUCKETS * size_of::<usize>()
+            + options.n_threads.max(1) * 131_072
+            + 65_536,
+    })
+}
+
 pub fn run(options: &Read2SdbgOptions) -> Result<Read2SdbgStats, String> {
     validate(options)?;
     let collection = SequenceLibCollection::read(&options.read_lib_file)?;
@@ -182,12 +205,12 @@ pub fn run(options: &Read2SdbgOptions) -> Result<Read2SdbgStats, String> {
         options.host_mem,
         options.mem_flag,
         options.n_threads,
-        2 * row_bytes,
+        3 * row_bytes,
         memory_for_data,
     );
     let stage2_peak = resident_input_bytes
         + sorting_overhead(options.n_threads)
-        + 2 * largest_batch(&batches, &bucket_sizes) * row_bytes;
+        + 3 * largest_batch(&batches, &bucket_sizes) * row_bytes;
     let mut writer = SdbgWriter::new(&options.output_prefix, options.k, options.n_threads)?;
     for batch in batches {
         let selected = selection_table(&batch);
@@ -210,13 +233,14 @@ pub fn run(options: &Read2SdbgOptions) -> Result<Read2SdbgStats, String> {
 }
 
 fn sorting_overhead(n_threads: usize) -> usize {
-    NUM_BUCKETS * (size_of::<usize>() + size_of::<SdbgBucketRecord>())
+    3 * NUM_BUCKETS * size_of::<usize>()
+        + NUM_BUCKETS * size_of::<SdbgBucketRecord>()
         + n_threads.max(1) * 131_072
         + 65_536
 }
 
 fn estimated_row_bytes<T>(k: usize) -> usize {
-    2 * size_of::<T>() + 2 * k + 512
+    3 * size_of::<T>() + 3 * k + 768
 }
 
 fn largest_batch(batches: &[Vec<usize>], bucket_sizes: &[usize; NUM_BUCKETS]) -> usize {
@@ -241,27 +265,20 @@ fn parallel_read_bucket_sizes(
     pool: &ThreadPool,
     activity: &ParallelActivity,
 ) -> [usize; NUM_BUCKETS] {
-    let mut sizes = [0_usize; NUM_BUCKETS];
-    for chunk_start in (0..reads.len()).step_by(READ_CHUNK) {
-        let end = (chunk_start + READ_CHUNK).min(reads.len());
-        let partials = pool.install(|| {
-            (chunk_start..end)
-                .into_par_iter()
-                .map(|read_id| {
-                    let _active = activity.enter();
-                    let mut local = BTreeMap::<usize, usize>::new();
-                    for_each_read_bwt_row_at(options, reads, read_id, |s, _| {
-                        *local.entry(bucket_for(&s)).or_default() += 1;
-                    });
-                    local
-                })
-                .collect::<Vec<_>>()
+    let counts = (0..NUM_BUCKETS)
+        .map(|_| AtomicUsize::new(0))
+        .collect::<Vec<_>>();
+    pool.install(|| {
+        (0..reads.len()).into_par_iter().for_each(|read_id| {
+            let _active = activity.enter();
+            for_each_read_bwt_row_at(options, reads, read_id, |s, _| {
+                counts[bucket_for(&s)].fetch_add(1, Ordering::Relaxed);
+            });
         });
-        for local in partials {
-            for (bucket, count) in local {
-                sizes[bucket] += count;
-            }
-        }
+    });
+    let mut sizes = [0_usize; NUM_BUCKETS];
+    for (bucket, count) in counts.iter().enumerate() {
+        sizes[bucket] = count.load(Ordering::Relaxed);
     }
     sizes
 }
@@ -273,7 +290,7 @@ fn parallel_read_groups(
     activity: &ParallelActivity,
     selected: &[bool; NUM_BUCKETS],
 ) -> BTreeMap<Vec<u8>, Vec<BwtRow>> {
-    let mut groups = BTreeMap::new();
+    let mut groups = BTreeMap::<Vec<u8>, Vec<BwtRow>>::new();
     for chunk_start in (0..reads.len()).step_by(READ_CHUNK) {
         let end = (chunk_start + READ_CHUNK).min(reads.len());
         let partials = pool.install(|| {
@@ -281,10 +298,10 @@ fn parallel_read_groups(
                 .into_par_iter()
                 .map(|read_id| {
                     let _active = activity.enter();
-                    let mut local = BTreeMap::<Vec<u8>, Vec<BwtRow>>::new();
+                    let mut local = Vec::new();
                     for_each_read_bwt_row_at(options, reads, read_id, |s, row| {
                         if selected[bucket_for(&s)] {
-                            local.entry(s).or_default().push(row);
+                            local.push((s, row));
                         }
                     });
                     local
@@ -292,16 +309,12 @@ fn parallel_read_groups(
                 .collect::<Vec<_>>()
         });
         for local in partials {
-            merge_groups(&mut groups, local);
+            for (s, row) in local {
+                groups.entry(s).or_default().push(row);
+            }
         }
     }
     groups
-}
-
-fn merge_groups<T>(groups: &mut BTreeMap<Vec<u8>, Vec<T>>, local: BTreeMap<Vec<u8>, Vec<T>>) {
-    for (s, mut rows) in local {
-        groups.entry(s).or_default().append(&mut rows);
-    }
 }
 
 fn for_each_read_bwt_row_at(
@@ -376,27 +389,20 @@ fn collect_solid_edges(
     activity: &ParallelActivity,
     resident_input_bytes: usize,
 ) -> Result<(usize, usize, usize), String> {
-    let mut bucket_sizes = [0_usize; NUM_BUCKETS];
-    for chunk_start in (0..reads.len()).step_by(READ_CHUNK) {
-        let end = (chunk_start + READ_CHUNK).min(reads.len());
-        let partials = pool.install(|| {
-            (chunk_start..end)
-                .into_par_iter()
-                .map(|read_id| {
-                    let _active = activity.enter();
-                    let mut local = BTreeMap::<usize, usize>::new();
-                    for_each_stage1_row_at(options, reads, read_id, |s, _| {
-                        *local.entry(bucket_for(&s)).or_default() += 1;
-                    });
-                    local
-                })
-                .collect::<Vec<_>>()
+    let counts = (0..NUM_BUCKETS)
+        .map(|_| AtomicUsize::new(0))
+        .collect::<Vec<_>>();
+    pool.install(|| {
+        (0..reads.len()).into_par_iter().for_each(|read_id| {
+            let _active = activity.enter();
+            for_each_stage1_row_at(options, reads, read_id, |s, _| {
+                counts[bucket_for(&s)].fetch_add(1, Ordering::Relaxed);
+            });
         });
-        for local in partials {
-            for (bucket, count) in local {
-                bucket_sizes[bucket] += count;
-            }
-        }
+    });
+    let mut bucket_sizes = [0_usize; NUM_BUCKETS];
+    for (bucket, count) in counts.iter().enumerate() {
+        bucket_sizes[bucket] = count.load(Ordering::Relaxed);
     }
     let row_bytes = estimated_row_bytes::<ReadRow>(options.k);
     let memory_for_data = resident_input_bytes + sorting_overhead(options.n_threads);
@@ -405,13 +411,13 @@ fn collect_solid_edges(
         options.host_mem,
         options.mem_flag,
         options.n_threads,
-        2 * row_bytes,
+        3 * row_bytes,
         memory_for_data,
     );
     let memory_passes = batches.len();
     let estimated_peak = resident_input_bytes
         + sorting_overhead(options.n_threads)
-        + 2 * largest_batch(&batches, &bucket_sizes) * row_bytes;
+        + 3 * largest_batch(&batches, &bucket_sizes) * row_bytes;
     let num_mercy_files = mercy_file_count(reads.len());
     let mut mercy_files = Vec::with_capacity(num_mercy_files);
     for file_id in 0..num_mercy_files {
@@ -440,10 +446,10 @@ fn collect_solid_edges(
                     .into_par_iter()
                     .map(|read_id| {
                         let _active = activity.enter();
-                        let mut local = BTreeMap::<Vec<u8>, Vec<ReadRow>>::new();
+                        let mut local = Vec::new();
                         for_each_stage1_row_at(options, reads, read_id, |s, row| {
                             if selected[bucket_for(&s)] {
-                                local.entry(s).or_default().push(row);
+                                local.push((s, row));
                             }
                         });
                         local
@@ -451,7 +457,9 @@ fn collect_solid_edges(
                     .collect::<Vec<_>>()
             });
             for local in partials {
-                merge_groups(&mut groups, local);
+                for (s, row) in local {
+                    groups.entry(s).or_default().push(row);
+                }
             }
         }
         let mut ranked = groups.into_iter().collect::<Vec<_>>();
