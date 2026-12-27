@@ -1,6 +1,7 @@
 use megahit::io::{Input, finish_input};
 use megahit::iterate::{IterateOptions, run as run_iterate};
 use megahit::kmer_counter::{KmerCounterOptions, count as count_kmers};
+use megahit::pruning::{AssembleOptions, run as run_assembly};
 use megahit::read_lib::SequenceLibCollection;
 use megahit::read_to_sdbg::{Read2SdbgOptions, run as run_read2sdbg};
 use megahit::seq_to_sdbg::{Seq2SdbgOptions, run as run_seq2sdbg};
@@ -43,6 +44,7 @@ fn run() -> Result<(), String> {
         "read2sdbg" => read2sdbg(args)?,
         "seq2sdbg" => seq2sdbg(args)?,
         "iterate" => iterate(args)?,
+        "assemble" => assemble(args)?,
         "filterbylen" => filterbylen(args)?,
         "contig2fastg" => contig2fastg(args)?,
         _ => {
@@ -64,6 +66,7 @@ fn show_help() {
          \x20      read2sdbg      build an SdBG directly from reads\n\
          \x20      seq2sdbg       build an SdBG from edges and contigs\n\
          \x20      iterate        extract edges for the next k\n\
+         \x20      assemble       assemble contigs from SdBG\n\
          \x20      filterbylen    filter contigs by length\n\
          \x20      checkcpu       check whether the run-time CPU supports POPCNT and BMI2\n\
          \x20      checkpopcnt    check whether the run-time CPU supports POPCNT\n\
@@ -393,6 +396,115 @@ fn iterate(args: &[String]) -> Result<(), String> {
     }
     run_iterate(&options)?;
     Ok(())
+}
+
+fn assemble(args: &[String]) -> Result<(), String> {
+    let mut options = AssembleOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let (name, inline_value) = match args[index].split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (args[index].as_str(), None),
+        };
+        index += 1;
+        if matches!(
+            name,
+            "--is_final_round" | "--output_standalone" | "--careful_bubble" | "--no-local"
+        ) {
+            if inline_value.is_some() {
+                return Err(format!("assemble: {name} takes no argument"));
+            }
+            match name {
+                "--is_final_round" => options.is_final_round = true,
+                "--output_standalone" | "--no-local" => options.output_standalone = true,
+                "--careful_bubble" => options.careful_bubble = true,
+                _ => unreachable!(),
+            }
+            continue;
+        }
+        if !matches!(
+            name,
+            "-s" | "--sdbg_name"
+                | "-o"
+                | "--output_prefix"
+                | "-t"
+                | "--num_cpu_threads"
+                | "--max_tip_len"
+                | "--min_standalone"
+                | "--bubble_level"
+                | "--merge_len"
+                | "--merge_similar"
+                | "--prune_level"
+                | "--disconnect_ratio"
+                | "--low_local_ratio"
+                | "--cleaning_rounds"
+                | "--min_depth"
+        ) {
+            return Err(format!("assemble: unknown option {name}"));
+        }
+        let value = sorting_option_value("assemble", args, &mut index, inline_value, name)?;
+        match name {
+            "-s" | "--sdbg_name" => options.sdbg_name = PathBuf::from(value),
+            "-o" | "--output_prefix" => options.output_prefix = PathBuf::from(value),
+            "-t" | "--num_cpu_threads" => {
+                options.num_cpu_threads = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid thread count".to_string())?;
+            }
+            "--max_tip_len" => {
+                options.max_tip_len = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid maximum tip length".to_string())?;
+            }
+            "--min_standalone" => {
+                options.min_standalone = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid minimum standalone length".to_string())?;
+            }
+            "--bubble_level" => {
+                options.bubble_level = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid bubble level".to_string())?;
+            }
+            "--merge_len" => {
+                options.merge_len = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid merge length".to_string())?;
+            }
+            "--merge_similar" => {
+                options.merge_similar = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid merge similarity".to_string())?;
+            }
+            "--prune_level" => {
+                options.prune_level = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid pruning level".to_string())?;
+            }
+            "--disconnect_ratio" => {
+                options.disconnect_ratio = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid disconnect ratio".to_string())?;
+            }
+            "--low_local_ratio" => {
+                options.low_local_ratio = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid low-local ratio".to_string())?;
+            }
+            "--cleaning_rounds" => {
+                options.cleaning_rounds = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid cleaning round count".to_string())?;
+            }
+            "--min_depth" => {
+                options.min_depth = value
+                    .parse()
+                    .map_err(|_| "assemble: invalid minimum depth".to_string())?;
+            }
+            _ => unreachable!(),
+        }
+    }
+    run_assembly(&options)
 }
 
 fn sorting_option_value<'a>(

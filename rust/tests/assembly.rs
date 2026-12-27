@@ -1,0 +1,560 @@
+use megahit::contig_output::output_contigs;
+use megahit::read_lib::SequenceLibCollection;
+use megahit::read_to_sdbg::{Read2SdbgOptions, run as run_read2sdbg};
+use megahit::sdbg::Sdbg;
+use megahit::sequence::parse_fastx;
+use megahit::unitig_graph::UnitigGraph;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const TOY_RECORDS: &str = "64080 0 0 2 1 0
+59715 0 8 1 0 0
+58618 0 10 1 0 0
+42254 0 12 1 0 0
+37945 0 14 1 0 0
+37865 0 16 1 0 0
+20708 0 18 1 0 0
+20389 0 20 1 0 0
+17299 0 22 1 0 0
+16020 0 24 1 0 0
+14654 0 26 1 0 0
+3663 0 28 1 0 0";
+const TOY_DATA: &str = "2104000050fa100414041104140413041404130413041204120411041202";
+const LOOP_RECORDS: &str = "58569 0 0 1 0 0
+58476 0 2 1 0 0
+52806 0 4 1 0 0
+51662 0 6 1 0 0
+51654 0 8 1 0 0
+50916 0 10 1 0 0
+47410 0 12 1 0 0
+45683 0 14 1 0 0
+40164 0 16 1 0 0
+40046 0 18 1 0 0
+37671 0 20 1 0 0
+37298 0 22 1 0 0
+29585 0 24 1 0 0
+29113 0 26 1 0 0
+28236 0 28 1 0 0
+27804 0 30 1 0 0
+19612 0 32 1 0 0
+18121 0 34 1 0 0
+14619 0 36 1 0 0
+12913 0 38 1 0 0
+10041 0 40 1 0 0
+10011 0 42 1 0 0
+7059 0 44 1 0 0
+6951 0 46 1 0 0";
+const LOOP_DATA: &str = "130111011201130111011201120112011101110114011401130113011101110113011301140112011401140114011201";
+const TOY_FOLDED: &str = ">k9_0 flag=1 multi=3.8182 len=15
+AACCGGTTACGTAAC
+";
+const LOOP_CONTIG: &str = ">k9_0 flag=3 multi=1.0000 len=21
+GTGCATCGATACGTGCATCGA
+";
+const BRANCH_UNPRUNED: &str = ">k9_0 flag=0 multi=11.0000 len=15
+TTGACCGTAGCTGAC
+>k9_1 flag=0 multi=10.0000 len=19
+GTAGCTGACAGCTATGGAC
+>k9_2 flag=0 multi=1.0000 len=19
+GTAGCTGACGGCTATGGAC
+>k9_3 flag=0 multi=11.0000 len=15
+GCTATGGACCATGCA
+";
+const BRANCH_PRUNED: &str = ">k9_0 flag=1 multi=10.5455 len=31
+TTGACCGTAGCTGACAGCTATGGACCATGCA
+";
+const BRANCH_ADDITIONAL: &str = ">k9_0 flag=1 multi=1.0000 len=31
+TTGACCGTAGCTGACAGCTATGGACCATGCA
+";
+const BRANCH_WEAK_LINKS: &str = ">k9_0 flag=1 multi=10.5455 len=31
+TTGACCGTAGCTGACAGCTATGGACCATGCA
+>k9_1 flag=1 multi=1.0000 len=17
+TCCATAGCCGTCAGCTA
+";
+const CAREFUL_BUBBLES: &str = ">k9_0 flag=0 multi=1.0000 len=19
+GTAGCTGACGGCTATGGAC
+>k9_0 flag=0 multi=3.0000 len=15
+TTGACCGTAGCTGAC
+>k9_0 flag=0 multi=3.0000 len=15
+GCTATGGACCATGCA
+";
+const CAREFUL_PRUNED: &str = ">k9_0 flag=1 multi=2.5455 len=31
+TTGACCGTAGCTGACAGCTATGGACCATGCA
+";
+const K255_CONTIG: &str = ">k255_0 flag=1 multi=1.0000 len=300
+AGACGTGCTCTGCTATAGACGAGCCCGAGGTAAGTGAGATACCGTGAATTGCGAGTGTGCGTTGAGTAGGAGACATGGTCCTACTAATATCTAGCAGGTTCTTGAGGTGCGCGCGTTACATCAGGAAGCCCCCACGGTGCAGGGGACGTGTCCGGACCCAATGACTACGTGAGACCCATCAAGCAGGGCGCCCAGACCTGCAGACCAAAACGATGGGCTGTAAATGTGCCCGCGGTCAAGCACGTTTCTCAGACAATGCGTATACACTGTTACTCAACTAGTCGCAATCGGGATTAATGA
+";
+
+static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "megahit-assembly-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len() % 2, 0);
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn suffixed(prefix: &Path, suffix: &str) -> PathBuf {
+    let mut path = prefix.as_os_str().to_os_string();
+    path.push(suffix);
+    path.into()
+}
+
+fn write_sdbg(prefix: &Path, records: &str, data_hex: &str) {
+    let mut metadata = String::from("k 9\nwords_per_tip_label 1\nnum_buckets 65536\nnum_files 1\n");
+    for line in records.lines() {
+        metadata.push_str(line);
+        metadata.push('\n');
+    }
+    let null = usize::MAX.to_string();
+    for _ in records.lines().count()..65536 {
+        writeln!(metadata, "{null} {null} 0 0 0 0").unwrap();
+    }
+    fs::write(suffixed(prefix, ".sdbg_info"), metadata).unwrap();
+    fs::write(suffixed(prefix, ".sdbg.0"), hex_bytes(data_hex)).unwrap();
+}
+
+fn build_library(path: &Path, reads: &[Vec<u8>]) {
+    let fasta = path.with_extension("fa");
+    let mut input = Vec::new();
+    for (index, read) in reads.iter().enumerate() {
+        writeln!(input, ">read{index}").unwrap();
+        input.extend_from_slice(read);
+        input.push(b'\n');
+    }
+    fs::write(&fasta, input).unwrap();
+    let config = path.with_extension("lib");
+    fs::write(&config, format!("test\nse {}\n", fasta.display())).unwrap();
+    SequenceLibCollection::build(&config, path).unwrap();
+}
+
+fn build_graph(library: &Path, output: &Path, reads: &[Vec<u8>], k: usize) {
+    build_library(library, reads);
+    run_read2sdbg(&Read2SdbgOptions {
+        k,
+        solid_threshold: 1,
+        host_mem: 1_000_000_000.0,
+        n_threads: 4,
+        read_lib_file: library.to_path_buf(),
+        output_prefix: output.to_path_buf(),
+        mem_flag: 1,
+        need_mercy: false,
+    })
+    .unwrap();
+}
+
+fn branch_reads() -> Vec<Vec<u8>> {
+    let mut reads = vec![b"TTGACCGTAGCTGACAGCTATGGACCATGCA".to_vec(); 10];
+    reads.push(b"TTGACCGTAGCTGACGGCTATGGACCATGCA".to_vec());
+    reads
+}
+
+fn core(command: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_megahit_core"))
+        .arg(command)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn assemble(graph: &Path, output: &Path, threads: usize, extra: &[&str]) -> Output {
+    let graph = graph.to_str().unwrap();
+    let output_prefix = output.to_str().unwrap();
+    let threads = threads.to_string();
+    let mut args = vec!["-s", graph, "-o", output_prefix, "-t", &threads];
+    args.extend_from_slice(extra);
+    core("assemble", &args)
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_file(prefix: &Path, suffix: &str, expected: &str) {
+    assert_eq!(
+        fs::read_to_string(suffixed(prefix, suffix)).unwrap(),
+        expected,
+        "{suffix}"
+    );
+}
+
+#[test]
+fn unitig_graph_and_output_match_cpp_palindrome_and_loop() {
+    let temp = TempDir::new();
+    for (name, records, data, raw_sequence, folded, is_loop, is_palindrome) in [
+        (
+            "toy",
+            TOY_RECORDS,
+            TOY_DATA,
+            "AACCGGTTACGTAACCGGTT",
+            TOY_FOLDED,
+            false,
+            true,
+        ),
+        (
+            "loop",
+            LOOP_RECORDS,
+            LOOP_DATA,
+            "GTGCATCGATACGTGCATCGA",
+            LOOP_CONTIG,
+            true,
+            false,
+        ),
+    ] {
+        let prefix = temp.path(name);
+        write_sdbg(&prefix, records, data);
+        let graph = UnitigGraph::new(Sdbg::load_from_file(&prefix).unwrap()).unwrap();
+        assert_eq!(graph.size(), 1);
+        let adapter = graph.make_vertex_adapter(0, 0);
+        assert_eq!(graph.is_loop(adapter), is_loop);
+        assert_eq!(graph.is_palindrome(adapter), is_palindrome);
+        assert_eq!(graph.vertex_to_dna_string(adapter).unwrap(), raw_sequence);
+        let mut contigs = Vec::new();
+        let mut standalone = Vec::new();
+        let stats = output_contigs(&graph, &mut contigs, Some(&mut standalone), false, 0).unwrap();
+        assert_eq!(stats.blocks, 1);
+        assert_eq!(stats.max_block_vertices, 1);
+        assert!(contigs.is_empty());
+        assert_eq!(String::from_utf8(standalone).unwrap(), folded);
+    }
+}
+
+#[test]
+fn assemble_no_local_short_standalone_filter_matches_cpp() {
+    let temp = TempDir::new();
+    let graph = temp.path("toy");
+    write_sdbg(&graph, TOY_RECORDS, TOY_DATA);
+    for (min_standalone, expected) in [(16, ""), (15, TOY_FOLDED)] {
+        let output = temp.path(&format!("filtered-{min_standalone}"));
+        let threshold = min_standalone.to_string();
+        let result = assemble(
+            &graph,
+            &output,
+            1,
+            &[
+                "--max_tip_len",
+                "0",
+                "--min_depth",
+                "1",
+                "--min_standalone",
+                &threshold,
+                "--bubble_level",
+                "0",
+                "--prune_level",
+                "0",
+                "--cleaning_rounds",
+                "1",
+                "--no-local",
+            ],
+        );
+        assert_success(&result);
+        assert_file(&output, ".contigs.fa", "");
+        assert_file(&output, ".final.contigs.fa", expected);
+    }
+}
+
+#[test]
+fn assemble_default_sdbg_tip_pruning_matches_cpp() {
+    let temp = TempDir::new();
+    let graph = temp.path("toy");
+    write_sdbg(&graph, TOY_RECORDS, TOY_DATA);
+    let output = temp.path("tips");
+    let result = assemble(
+        &graph,
+        &output,
+        1,
+        &[
+            "--min_depth",
+            "1",
+            "--min_standalone",
+            "0",
+            "--bubble_level",
+            "0",
+            "--prune_level",
+            "0",
+            "--cleaning_rounds",
+            "2",
+            "--output_standalone",
+        ],
+    );
+    assert_success(&result);
+    assert_file(&output, ".contigs.fa", "");
+    assert_file(&output, ".final.contigs.fa", "");
+}
+
+#[test]
+fn assemble_bubble_removal_matches_cpp() {
+    let temp = TempDir::new();
+    let library = temp.path("branch-library");
+    let graph = temp.path("branch-graph");
+    build_graph(&library, &graph, &branch_reads(), 9);
+    let output = temp.path("bubble");
+    let result = assemble(
+        &graph,
+        &output,
+        1,
+        &[
+            "--max_tip_len",
+            "0",
+            "--min_depth",
+            "2",
+            "--min_standalone",
+            "0",
+            "--bubble_level",
+            "2",
+            "--merge_len",
+            "20",
+            "--merge_similar",
+            "0.98",
+            "--prune_level",
+            "0",
+            "--cleaning_rounds",
+            "2",
+        ],
+    );
+    assert_success(&result);
+    assert_file(&output, ".contigs.fa", BRANCH_PRUNED);
+}
+
+#[test]
+fn assemble_pruning_levels_zero_through_three_match_cpp() {
+    let temp = TempDir::new();
+    let library = temp.path("branch-library");
+    let graph = temp.path("branch-graph");
+    build_graph(&library, &graph, &branch_reads(), 9);
+    for level in 0..=3 {
+        let output = temp.path(&format!("prune-{level}"));
+        let level_string = level.to_string();
+        let result = assemble(
+            &graph,
+            &output,
+            1,
+            &[
+                "--max_tip_len",
+                "-2",
+                "--min_depth",
+                "2",
+                "--min_standalone",
+                "0",
+                "--bubble_level",
+                "0",
+                "--disconnect_ratio",
+                "0",
+                "--prune_level",
+                &level_string,
+                "--cleaning_rounds",
+                "1",
+            ],
+        );
+        assert_success(&result);
+        let expected_contigs = if level <= 1 {
+            BRANCH_UNPRUNED
+        } else {
+            BRANCH_PRUNED
+        };
+        let expected_additional = if level == 1 { BRANCH_ADDITIONAL } else { "" };
+        assert_file(&output, ".contigs.fa", expected_contigs);
+        if level >= 1 {
+            assert_file(&output, ".addi.fa", expected_additional);
+        } else {
+            assert!(!suffixed(&output, ".addi.fa").exists());
+        }
+    }
+}
+
+#[test]
+fn assemble_weak_link_disconnection_matches_cpp() {
+    let temp = TempDir::new();
+    let library = temp.path("branch-library");
+    let graph = temp.path("branch-graph");
+    build_graph(&library, &graph, &branch_reads(), 9);
+    let output = temp.path("weak");
+    let result = assemble(
+        &graph,
+        &output,
+        1,
+        &[
+            "--max_tip_len",
+            "0",
+            "--min_depth",
+            "1",
+            "--min_standalone",
+            "0",
+            "--bubble_level",
+            "0",
+            "--disconnect_ratio",
+            "0.1",
+            "--prune_level",
+            "0",
+            "--cleaning_rounds",
+            "1",
+        ],
+    );
+    assert_success(&result);
+    assert_file(&output, ".contigs.fa", BRANCH_WEAK_LINKS);
+}
+
+#[test]
+fn excessive_pruning_preserves_careful_bubble_records() {
+    let temp = TempDir::new();
+    let library = temp.path("careful-library");
+    let graph = temp.path("careful-graph");
+    let reads = [
+        b"TTGACCGTAGCTGACAGCTATGGACCATGCA".to_vec(),
+        b"TTGACCGTAGCTGACAGCTATGGACCATGCA".to_vec(),
+        b"TTGACCGTAGCTGACGGCTATGGACCATGCA".to_vec(),
+    ];
+    build_graph(&library, &graph, &reads, 9);
+    let output = temp.path("careful");
+    let result = assemble(
+        &graph,
+        &output,
+        1,
+        &[
+            "--max_tip_len",
+            "0",
+            "--min_depth",
+            "0.5",
+            "--min_standalone",
+            "0",
+            "--bubble_level",
+            "0",
+            "--disconnect_ratio",
+            "0",
+            "--prune_level",
+            "3",
+            "--cleaning_rounds",
+            "1",
+            "--careful_bubble",
+        ],
+    );
+    assert_success(&result);
+    assert_file(&output, ".contigs.fa", CAREFUL_PRUNED);
+    assert_file(&output, ".bubble_seq.fa", CAREFUL_BUBBLES);
+    assert_file(&output, ".bubble_seq.fa.info", "3 84\n");
+}
+
+#[test]
+fn assemble_k255_matches_cpp() {
+    let temp = TempDir::new();
+    let source = parse_fastx(
+        &fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../test_data/loop.fa")).unwrap(),
+    )
+    .unwrap()[0]
+        .sequence[..300]
+        .to_vec();
+    let library = temp.path("k255-library");
+    let graph = temp.path("k255-graph");
+    build_graph(&library, &graph, &[source], 255);
+    let output = temp.path("k255-assembly");
+    let result = assemble(
+        &graph,
+        &output,
+        1,
+        &[
+            "--max_tip_len",
+            "0",
+            "--min_standalone",
+            "0",
+            "--bubble_level",
+            "0",
+            "--prune_level",
+            "0",
+            "--cleaning_rounds",
+            "1",
+            "--output_standalone",
+        ],
+    );
+    assert_success(&result);
+    assert_file(&output, ".contigs.fa", "");
+    assert_file(&output, ".final.contigs.fa", K255_CONTIG);
+}
+
+#[test]
+fn output_blocks_are_bounded_and_32_thread_runs_are_identical() {
+    let temp = TempDir::new();
+    let mut state = 0x4d59_5df4_d0f3_3173_u64;
+    let reads = (0..1100)
+        .map(|_| {
+            (0..24)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    b"ACGT"[(state >> 62) as usize]
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let library = temp.path("many-library");
+    let graph_prefix = temp.path("many-graph");
+    build_graph(&library, &graph_prefix, &reads, 9);
+    let graph = UnitigGraph::new(Sdbg::load_from_file(&graph_prefix).unwrap()).unwrap();
+    assert!(graph.size() > 1024, "graph has {} vertices", graph.size());
+    let mut direct = Vec::new();
+    let stats = output_contigs(&graph, &mut direct, None, false, 0).unwrap();
+    assert!(stats.blocks >= 2);
+    assert_eq!(stats.max_block_vertices, 1024);
+    drop(graph);
+
+    let first = temp.path("many-first");
+    let second = temp.path("many-second");
+    let common = [
+        "--max_tip_len",
+        "0",
+        "--min_depth",
+        "1",
+        "--min_standalone",
+        "0",
+        "--bubble_level",
+        "0",
+        "--disconnect_ratio",
+        "0",
+        "--prune_level",
+        "0",
+        "--cleaning_rounds",
+        "1",
+    ];
+    assert_success(&assemble(&graph_prefix, &first, 32, &common));
+    assert_success(&assemble(&graph_prefix, &second, 32, &common));
+    let first_bytes = fs::read(suffixed(&first, ".contigs.fa")).unwrap();
+    assert_eq!(first_bytes, direct);
+    assert_eq!(
+        first_bytes,
+        fs::read(suffixed(&second, ".contigs.fa")).unwrap()
+    );
+}

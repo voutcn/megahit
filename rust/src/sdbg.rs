@@ -494,6 +494,13 @@ impl Sdbg {
         }
     }
 
+    pub(crate) fn free_multiplicity(&mut self) {
+        self.multiplicities = Multiplicities::Sparse {
+            small: Vec::new(),
+            large: BTreeMap::new(),
+        };
+    }
+
     pub fn get_label(&self, edge_id: u64) -> Vec<u8> {
         let mut sequence = vec![0_u8; self.k() as usize];
         let mut x = edge_id;
@@ -556,17 +563,17 @@ impl Sdbg {
         }
     }
 
-    fn unique_next_edge(&self, edge_id: u64) -> Option<u64> {
+    pub(crate) fn unique_next_edge(&self, edge_id: u64) -> Option<u64> {
         let (degree, edges) = self.outgoing_edges(edge_id);
         if degree == 1 { Some(edges[0]) } else { None }
     }
 
-    fn unique_prev_edge(&self, edge_id: u64) -> Option<u64> {
+    pub(crate) fn unique_prev_edge(&self, edge_id: u64) -> Option<u64> {
         let (degree, edges) = self.incoming_edges(edge_id);
         if degree == 1 { Some(edges[0]) } else { None }
     }
 
-    fn outgoing_edges(&self, edge_id: u64) -> (i32, Vec<u64>) {
+    pub(crate) fn outgoing_edges(&self, edge_id: u64) -> (i32, Vec<u64>) {
         if !self.is_valid_edge(edge_id) {
             return (-1, Vec::new());
         }
@@ -590,7 +597,7 @@ impl Sdbg {
         (edges.len() as i32, edges)
     }
 
-    fn incoming_edges(&self, edge_id: u64) -> (i32, Vec<u64>) {
+    pub(crate) fn incoming_edges(&self, edge_id: u64) -> (i32, Vec<u64>) {
         if !self.is_valid_edge(edge_id) {
             return (-1, Vec::new());
         }
