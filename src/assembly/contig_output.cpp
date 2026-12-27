@@ -4,6 +4,7 @@
 
 #include "contig_output.h"
 #include <cassert>
+#include <vector>
 #include "definitions.h"
 #include "unitig_graph.h"
 
@@ -67,54 +68,74 @@ void OutputContigs(UnitigGraph &graph, ContigWriter *contig_writer,
                                                              // changed contigs,
                                                              // must not output
                                                              // final contigs
+  struct Record {
+    std::string sequence;
+    ContigWriter *writer{nullptr};
+    int flag{0};
+    double multi{0.0};
+  };
+  constexpr UnitigGraph::size_type kOutputBlockSize = 1024;
+  for (UnitigGraph::size_type first = 0; first < graph.size();
+       first += kOutputBlockSize) {
+    const auto last = std::min(first + kOutputBlockSize, graph.size());
+    std::vector<Record> records(last - first);
 
 #pragma omp parallel for
-  for (UnitigGraph::size_type i = 0; i < graph.size(); ++i) {
-    auto adapter = graph.MakeVertexAdapter(i);
-    if (change_only && !adapter.IsChanged()) {
-      continue;
-    }
-    double multi = change_only ? 1
-                               : std::min(static_cast<double>(kMaxMul),
-                                          adapter.GetAvgDepth());
-    std::string ascii_contig = graph.VertexToDNAString(adapter);
-
-    if (adapter.IsLoop()) {
-      int flag = contig_flag::kLoop | contig_flag::kStandalone;
-      auto writer = contig_writer;
-
-      if (adapter.IsPalindrome()) {
-        FoldPalindrome(ascii_contig, graph.k(), adapter.IsLoop());
-        flag = contig_flag::kStandalone;
+    for (UnitigGraph::size_type i = first; i < last; ++i) {
+      auto adapter = graph.MakeVertexAdapter(i);
+      if (change_only && !adapter.IsChanged()) {
+        continue;
       }
+      auto &record = records[i - first];
+      record.multi = change_only ? 1
+                                 : std::min(static_cast<double>(kMaxMul),
+                                            adapter.GetAvgDepth());
+      record.sequence = graph.VertexToDNAString(adapter);
 
-      if (final_contig_writer != nullptr) {
-        if (ascii_contig.length() < min_standalone) {
-          continue;
-        } else {
-          writer = final_contig_writer;
-        }
-      }
-      writer->WriteContig(ascii_contig, graph.k(), i, flag, multi);
-    } else {
-      auto out_file = contig_writer;
-      int flag = 0;
+      if (adapter.IsLoop()) {
+        record.flag = contig_flag::kLoop | contig_flag::kStandalone;
+        record.writer = contig_writer;
 
-      if (adapter.IsStandalone() ||
-          (graph.InDegree(adapter) == 0 && graph.OutDegree(adapter) == 0)) {
         if (adapter.IsPalindrome()) {
-          FoldPalindrome(ascii_contig, graph.k(), adapter.IsLoop());
+          FoldPalindrome(record.sequence, graph.k(), adapter.IsLoop());
+          record.flag = contig_flag::kStandalone;
         }
-        flag = contig_flag::kStandalone;
+
         if (final_contig_writer != nullptr) {
-          if (ascii_contig.length() < min_standalone) {
+          if (record.sequence.length() < min_standalone) {
+            record.writer = nullptr;
             continue;
           } else {
-            out_file = final_contig_writer;
+            record.writer = final_contig_writer;
+          }
+        }
+      } else {
+        record.writer = contig_writer;
+
+        if (adapter.IsStandalone() ||
+            (graph.InDegree(adapter) == 0 && graph.OutDegree(adapter) == 0)) {
+          if (adapter.IsPalindrome()) {
+            FoldPalindrome(record.sequence, graph.k(), adapter.IsLoop());
+          }
+          record.flag = contig_flag::kStandalone;
+          if (final_contig_writer != nullptr) {
+            if (record.sequence.length() < min_standalone) {
+              record.writer = nullptr;
+              continue;
+            } else {
+              record.writer = final_contig_writer;
+            }
           }
         }
       }
-      out_file->WriteContig(ascii_contig, graph.k(), i, flag, multi);
+    }
+
+    for (UnitigGraph::size_type i = first; i < last; ++i) {
+      auto &record = records[i - first];
+      if (record.writer != nullptr) {
+        record.writer->WriteContig(record.sequence, graph.k(), i, record.flag,
+                                   record.multi);
+      }
     }
   }
 }

@@ -38,3 +38,7 @@ clang
 sanitizer
 cov
 tsan
+benchmark/data/
+benchmark/scratch/
+*.part
+.superpowers/

@@ -1,0 +1,58 @@
+{
+  "ecoli": {
+    "accession": "ERR008613",
+    "organism": "Escherichia coli K-12 MG1655",
+    "source": "https://www.ncbi.nlm.nih.gov/sra/ERR008613",
+    "instrument": "Illumina Genome Analyzer II",
+    "k_list": "21,29,39,59,79,99,119",
+    "expected": {
+      "pairs": 14214324
+    },
+    "archive": {
+      "url": "https://ftp.sra.ebi.ac.uk/vol1/run/ERR008/ERR008613/200x100x100-081224_EAS20_0008_FC30TBBAAXX-6.tar.gz",
+      "filename": "ERR008613.tar.gz",
+      "bytes": 2456877415,
+      "md5": "e364ed2692b90fb44d8822456550895d"
+    },
+    "reference": {
+      "accession": "GCF_000005845.2",
+      "assembly": "ASM584v2",
+      "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/005/845/GCF_000005845.2_ASM584v2/GCF_000005845.2_ASM584v2_genomic.fna.gz",
+      "filename": "GCF_000005845.2_ASM584v2_genomic.fna.gz",
+      "bytes": 1379902,
+      "md5": "c13d459b5caa702ff7e1f26fe44b8ad7"
+    }
+  },
+  "yeast": {
+    "accession": "ERR1938683",
+    "organism": "Saccharomyces cerevisiae S288c",
+    "source": "https://www.ebi.ac.uk/ena/browser/view/ERR1938683",
+    "study": "PRJEB19900",
+    "instrument": "Illumina MiSeq",
+    "k_list": "21,29,39,59,79,99,119,141",
+    "expected": {
+      "pairs": 3318467,
+      "bases": 995540100
+    },
+    "reads": [
+      {
+        "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR193/003/ERR1938683/ERR1938683_1.fastq.gz",
+        "bytes": 211932197,
+        "md5": "9a635e035371a81c8538698a54a24bfc"
+      },
+      {
+        "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR193/003/ERR1938683/ERR1938683_2.fastq.gz",
+        "bytes": 245476606,
+        "md5": "48f362c1d7a95b996bc7931669b1d74b"
+      }
+    ],
+    "reference": {
+      "accession": "GCF_000146045.2",
+      "assembly": "R64",
+      "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/146/045/GCF_000146045.2_R64/GCF_000146045.2_R64_genomic.fna.gz",
+      "filename": "GCF_000146045.2_R64_genomic.fna.gz",
+      "bytes": 3843460,
+      "md5": "88c38b957b721dfc50e6c4df03b6242e"
+    }
+  }
+}

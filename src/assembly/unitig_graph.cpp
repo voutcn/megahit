@@ -18,7 +18,7 @@ UnitigGraph::UnitigGraph(SDBG *sdbg)
   AtomicBitVector locks(sdbg_->size());
   size_t count_palindrome = 0;
 // assemble simple paths
-#pragma omp parallel for reduction(+ : count_palindrome)
+#pragma omp parallel for reduction(+ : count_palindrome) num_threads(1)
   for (uint64_t edge_idx = 0; edge_idx < sdbg_->size(); ++edge_idx) {
     if (!locks.at(edge_idx) && sdbg_->IsValidEdge(edge_idx) &&
         sdbg_->NextSimplePathEdge(edge_idx) == SDBG::kNullID &&
@@ -86,7 +86,7 @@ UnitigGraph::UnitigGraph(SDBG *sdbg)
   // assemble looped paths
   std::mutex loop_lock;
   size_t count_loop = 0;
-#pragma omp parallel for
+#pragma omp parallel for num_threads(1)
   for (size_t edge_idx = 0; edge_idx < sdbg_->size(); ++edge_idx) {
     if (!locks.at(edge_idx) && sdbg_->IsValidEdge(edge_idx)) {
       std::lock_guard<std::mutex> lk(loop_lock);
@@ -238,7 +238,7 @@ void UnitigGraph::Refresh(bool set_changed) {
   }
 
   AtomicBitVector locks(size());
-#pragma omp parallel for
+#pragma omp parallel for num_threads(1)
   for (size_type i = 0; i < vertices_.size(); ++i) {
     auto adapter = MakeSudoAdapter(i);
     if (adapter.IsStandalone() || (adapter.GetFlag() & kDeleted)) {
@@ -297,7 +297,7 @@ void UnitigGraph::Refresh(bool set_changed) {
 
   // looped path
   std::mutex mutex;
-#pragma omp parallel for
+#pragma omp parallel for num_threads(1)
   for (size_type i = 0; i < vertices_.size(); ++i) {
     auto adapter = MakeSudoAdapter(i);
     if (!adapter.IsStandalone() && !adapter.GetFlag()) {
