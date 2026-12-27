@@ -1,6 +1,9 @@
 use megahit::io::{Input, finish_input};
+use megahit::iterate::{IterateOptions, run as run_iterate};
 use megahit::kmer_counter::{KmerCounterOptions, count as count_kmers};
 use megahit::read_lib::SequenceLibCollection;
+use megahit::read_to_sdbg::{Read2SdbgOptions, run as run_read2sdbg};
+use megahit::seq_to_sdbg::{Seq2SdbgOptions, run as run_seq2sdbg};
 use megahit::sequence::FastxReader;
 use megahit::{MAX_K, PACKAGE_VERSION};
 use std::collections::BTreeMap;
@@ -37,6 +40,9 @@ fn run() -> Result<(), String> {
         "readstat" => readstat(args)?,
         "buildlib" => buildlib(args)?,
         "count" => count(args)?,
+        "read2sdbg" => read2sdbg(args)?,
+        "seq2sdbg" => seq2sdbg(args)?,
+        "iterate" => iterate(args)?,
         "filterbylen" => filterbylen(args)?,
         "contig2fastg" => contig2fastg(args)?,
         _ => {
@@ -55,6 +61,9 @@ fn show_help() {
          \x20      readstat       calculate read stats (# of reads, bases, longest, shortest, average)\n\
          \x20      buildlib       build read library\n\
          \x20      count          kmer counting\n\
+         \x20      read2sdbg      build an SdBG directly from reads\n\
+         \x20      seq2sdbg       build an SdBG from edges and contigs\n\
+         \x20      iterate        extract edges for the next k\n\
          \x20      filterbylen    filter contigs by length\n\
          \x20      checkcpu       check whether the run-time CPU supports POPCNT and BMI2\n\
          \x20      checkpopcnt    check whether the run-time CPU supports POPCNT\n\
@@ -172,6 +181,233 @@ fn count_option_value<'a>(
     let value = args
         .get(*index)
         .ok_or_else(|| format!("count: option {name} requires an argument"))?;
+    *index += 1;
+    Ok(value)
+}
+
+fn read2sdbg(args: &[String]) -> Result<(), String> {
+    let mut options = Read2SdbgOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let (name, inline_value) = match args[index].split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (args[index].as_str(), None),
+        };
+        index += 1;
+        if name == "--need_mercy" {
+            if inline_value.is_some() {
+                return Err("read2sdbg: --need_mercy takes no argument".to_string());
+            }
+            options.need_mercy = true;
+            continue;
+        }
+        if !matches!(
+            name,
+            "-k" | "--kmer_k"
+                | "-m"
+                | "--min_kmer_frequency"
+                | "--host_mem"
+                | "--num_cpu_threads"
+                | "--read_lib_file"
+                | "--output_prefix"
+                | "--mem_flag"
+        ) {
+            return Err(format!("read2sdbg: unknown option {name}"));
+        }
+        let value = sorting_option_value("read2sdbg", args, &mut index, inline_value, name)?;
+        match name {
+            "-k" | "--kmer_k" => {
+                options.k = value
+                    .parse()
+                    .map_err(|_| "read2sdbg: invalid k-mer size".to_string())?;
+            }
+            "-m" | "--min_kmer_frequency" => {
+                options.solid_threshold = value
+                    .parse()
+                    .map_err(|_| "read2sdbg: invalid minimum k-mer frequency".to_string())?;
+            }
+            "--host_mem" => {
+                options.host_mem = value
+                    .parse()
+                    .map_err(|_| "read2sdbg: invalid host memory".to_string())?;
+            }
+            "--num_cpu_threads" => {
+                options.n_threads = value
+                    .parse()
+                    .map_err(|_| "read2sdbg: invalid thread count".to_string())?;
+            }
+            "--read_lib_file" => options.read_lib_file = PathBuf::from(value),
+            "--output_prefix" => options.output_prefix = PathBuf::from(value),
+            "--mem_flag" => {
+                options.mem_flag = value
+                    .parse()
+                    .map_err(|_| "read2sdbg: invalid memory flag".to_string())?;
+            }
+            _ => unreachable!(),
+        }
+    }
+    if options.n_threads == 0 {
+        options.n_threads = std::thread::available_parallelism()
+            .map_err(|error| error.to_string())?
+            .get();
+    }
+    run_read2sdbg(&options)?;
+    Ok(())
+}
+
+fn seq2sdbg(args: &[String]) -> Result<(), String> {
+    let mut options = Seq2SdbgOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let (name, inline_value) = match args[index].split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (args[index].as_str(), None),
+        };
+        index += 1;
+        if name == "--need_mercy" {
+            if inline_value.is_some() {
+                return Err("seq2sdbg: --need_mercy takes no argument".to_string());
+            }
+            options.need_mercy = true;
+            continue;
+        }
+        if !matches!(
+            name,
+            "--host_mem"
+                | "-k"
+                | "--kmer_size"
+                | "--kmer_from"
+                | "-t"
+                | "--num_cpu_threads"
+                | "--contig"
+                | "--bubble"
+                | "--addi_contig"
+                | "--local_contig"
+                | "--input_prefix"
+                | "-o"
+                | "--output_prefix"
+                | "--mem_flag"
+        ) {
+            return Err(format!("seq2sdbg: unknown option {name}"));
+        }
+        let value = sorting_option_value("seq2sdbg", args, &mut index, inline_value, name)?;
+        match name {
+            "--host_mem" => {
+                options.host_mem = value
+                    .parse()
+                    .map_err(|_| "seq2sdbg: invalid host memory".to_string())?;
+            }
+            "-k" | "--kmer_size" => {
+                options.k = value
+                    .parse()
+                    .map_err(|_| "seq2sdbg: invalid k-mer size".to_string())?;
+            }
+            "--kmer_from" => {
+                options.k_from = value
+                    .parse()
+                    .map_err(|_| "seq2sdbg: invalid previous k-mer size".to_string())?;
+            }
+            "-t" | "--num_cpu_threads" => {
+                options.n_threads = value
+                    .parse()
+                    .map_err(|_| "seq2sdbg: invalid thread count".to_string())?;
+            }
+            "--contig" => options.contig = PathBuf::from(value),
+            "--bubble" => options.bubble_seq = PathBuf::from(value),
+            "--addi_contig" => options.addi_contig = PathBuf::from(value),
+            "--local_contig" => options.local_contig = PathBuf::from(value),
+            "--input_prefix" => options.input_prefix = PathBuf::from(value),
+            "-o" | "--output_prefix" => options.output_prefix = PathBuf::from(value),
+            "--mem_flag" => {
+                options.mem_flag = value
+                    .parse()
+                    .map_err(|_| "seq2sdbg: invalid memory flag".to_string())?;
+            }
+            _ => unreachable!(),
+        }
+    }
+    if options.n_threads == 0 {
+        options.n_threads = std::thread::available_parallelism()
+            .map_err(|error| error.to_string())?
+            .get();
+    }
+    run_seq2sdbg(&options)?;
+    Ok(())
+}
+
+fn iterate(args: &[String]) -> Result<(), String> {
+    let mut options = IterateOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let (name, inline_value) = match args[index].split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (args[index].as_str(), None),
+        };
+        index += 1;
+        if !matches!(
+            name,
+            "-c" | "--contig_file"
+                | "-b"
+                | "--bubble_file"
+                | "-r"
+                | "--read_file"
+                | "-t"
+                | "--num_cpu_threads"
+                | "-k"
+                | "--kmer_k"
+                | "-s"
+                | "--step"
+                | "-o"
+                | "--output_prefix"
+        ) {
+            return Err(format!("iterate: unknown option {name}"));
+        }
+        let value = sorting_option_value("iterate", args, &mut index, inline_value, name)?;
+        match name {
+            "-c" | "--contig_file" => options.contig_file = PathBuf::from(value),
+            "-b" | "--bubble_file" => options.bubble_file = PathBuf::from(value),
+            "-r" | "--read_file" => options.read_file = PathBuf::from(value),
+            "-t" | "--num_cpu_threads" => {
+                options.num_cpu_threads = value
+                    .parse()
+                    .map_err(|_| "iterate: invalid thread count".to_string())?;
+            }
+            "-k" | "--kmer_k" => {
+                options.kmer_k = value
+                    .parse()
+                    .map_err(|_| "iterate: invalid k-mer size".to_string())?;
+            }
+            "-s" | "--step" => {
+                options.step = value
+                    .parse()
+                    .map_err(|_| "iterate: invalid step size".to_string())?;
+            }
+            "-o" | "--output_prefix" => options.output_prefix = PathBuf::from(value),
+            _ => unreachable!(),
+        }
+    }
+    if options.num_cpu_threads == 0 {
+        options.num_cpu_threads = std::thread::available_parallelism()
+            .map_err(|error| error.to_string())?
+            .get();
+    }
+    run_iterate(&options)?;
+    Ok(())
+}
+
+fn sorting_option_value<'a>(
+    command: &str,
+    args: &'a [String],
+    index: &mut usize,
+    inline_value: Option<&'a str>,
+    name: &str,
+) -> Result<&'a str, String> {
+    if let Some(value) = inline_value {
+        return Ok(value);
+    }
+    let value = args
+        .get(*index)
+        .ok_or_else(|| format!("{command}: option {name} requires an argument"))?;
     *index += 1;
     Ok(value)
 }

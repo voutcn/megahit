@@ -1,8 +1,11 @@
 pub mod io;
+pub mod iterate;
 pub mod kmer;
 pub mod kmer_counter;
 pub mod read_lib;
+pub mod read_to_sdbg;
 pub mod sdbg;
+pub mod seq_to_sdbg;
 pub mod sequence;
 
 pub use kmer::Kmer;
