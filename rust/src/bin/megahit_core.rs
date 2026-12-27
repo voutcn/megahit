@@ -1,11 +1,11 @@
+use megahit::io::{Input, finish_input};
+use megahit::read_lib::SequenceLibCollection;
 use megahit::sequence::FastxReader;
 use megahit::{MAX_K, PACKAGE_VERSION};
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
-use std::process::{Child, Command, ExitCode, Stdio};
-use std::thread::JoinHandle;
+use std::io::{self, BufRead, Write};
+use std::process::ExitCode;
 
 fn main() -> ExitCode {
     match run() {
@@ -33,6 +33,7 @@ fn run() -> Result<(), String> {
         "checkpopcnt" => println!("{}", u8::from(has_popcnt())),
         "checkbmi2" => println!("{}", u8::from(has_bmi2())),
         "readstat" => readstat(args)?,
+        "buildlib" => buildlib(args)?,
         "filterbylen" => filterbylen(args)?,
         "contig2fastg" => contig2fastg(args)?,
         _ => {
@@ -49,6 +50,7 @@ fn show_help() {
          \x20   sub-programs:\n\
          \x20      contig2fastg   convert MEGAHIT's k*.contigs.fa to fastg format\n\
          \x20      readstat       calculate read stats (# of reads, bases, longest, shortest, average)\n\
+         \x20      buildlib       build read library\n\
          \x20      filterbylen    filter contigs by length\n\
          \x20      checkcpu       check whether the run-time CPU supports POPCNT and BMI2\n\
          \x20      checkpopcnt    check whether the run-time CPU supports POPCNT\n\
@@ -78,114 +80,11 @@ fn has_bmi2() -> bool {
     false
 }
 
-struct Compressor {
-    child: Child,
-    feeder: JoinHandle<io::Result<()>>,
-    program: &'static str,
-}
-
-struct Input {
-    reader: Box<dyn BufRead>,
-    compressor: Option<Compressor>,
-}
-
-impl Input {
-    fn stdin() -> Result<Self, String> {
-        Self::new(io::stdin())
+fn buildlib(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("Usage buildlib <read_lib_file> <out_prefix>".to_string());
     }
-
-    fn file(path: &str) -> Result<Self, String> {
-        Self::new(File::open(path).map_err(|error| error.to_string())?)
-    }
-
-    fn new<R: Read + Send + 'static>(mut source: R) -> Result<Self, String> {
-        let mut prefix = vec![0; 3];
-        let mut prefix_len = 0;
-        while prefix_len < prefix.len() {
-            match source.read(&mut prefix[prefix_len..]) {
-                Ok(0) => break,
-                Ok(read) => prefix_len += read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        prefix.truncate(prefix_len);
-        let program = if prefix.starts_with(b"\x1f\x8b") {
-            Some("gzip")
-        } else if prefix.starts_with(b"BZh") {
-            Some("bzip2")
-        } else {
-            None
-        };
-        let mut source = BufReader::new(Cursor::new(prefix).chain(source));
-
-        let Some(program) = program else {
-            return Ok(Self {
-                reader: Box::new(source),
-                compressor: None,
-            });
-        };
-        let mut child = Command::new(program)
-            .arg("-dc")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("failed to start {program}: {error}"))?;
-        let mut child_stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("failed to open {program} input"))?;
-        let child_stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("failed to open {program} output"))?;
-        let feeder = std::thread::Builder::new()
-            .spawn(move || {
-                io::copy(&mut source, &mut child_stdin)?;
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
-
-        Ok(Self {
-            reader: Box::new(BufReader::new(child_stdout)),
-            compressor: Some(Compressor {
-                child,
-                feeder,
-                program,
-            }),
-        })
-    }
-
-    fn reader(&mut self) -> &mut dyn BufRead {
-        &mut *self.reader
-    }
-
-    fn finish(self) -> Result<(), String> {
-        let Self { reader, compressor } = self;
-        drop(reader);
-        let Some(Compressor {
-            mut child,
-            feeder,
-            program,
-        }) = compressor
-        else {
-            return Ok(());
-        };
-        let status = child.wait().map_err(|error| error.to_string())?;
-        let feeding = feeder
-            .join()
-            .map_err(|_| format!("{program} input thread panicked"))?
-            .map_err(|error| format!("{program} input failed: {error}"));
-        if !status.success() {
-            return Err(format!("{program} decompression failed with {status}"));
-        }
-        feeding
-    }
-}
-
-fn finish_input<T>(input: Input, result: Result<T, String>) -> Result<T, String> {
-    input.finish().and(result)
+    SequenceLibCollection::build(&args[0], &args[1])
 }
 
 fn readstat(args: &[String]) -> Result<(), String> {

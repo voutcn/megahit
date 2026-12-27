@@ -1,4 +1,6 @@
+pub mod io;
 pub mod kmer;
+pub mod read_lib;
 pub mod sequence;
 
 pub use kmer::Kmer;
