@@ -404,26 +404,122 @@ impl Drop for TempFasta {
     }
 }
 
+const CONTIGS_FASTA: &[u8] = b">one flag=0 multi=2.5 len=4\nAAAC\n>two flag=0 multi=3.0 len=4\nAACG\n>short flag=0 multi=9.0 len=2\nAA\n";
+const FASTG_OUTPUT: &[u8] = concat!(
+    ">NODE_1_length_4_cov_2.5000_ID_1:NODE_2_length_4_cov_3.0000_ID_3;\n",
+    "AAAC\n",
+    ">NODE_1_length_4_cov_2.5000_ID_1';\n",
+    "GTTT\n",
+    ">NODE_2_length_4_cov_3.0000_ID_3;\n",
+    "AACG\n",
+    ">NODE_2_length_4_cov_3.0000_ID_3':NODE_1_length_4_cov_2.5000_ID_1';\n",
+    "CGTT\n",
+)
+.as_bytes();
+
 #[test]
 fn contig2fastg_emits_literal_forward_reverse_and_edge_records() {
     let path = std::env::temp_dir().join(format!("megahit-primitives-{}.fa", std::process::id()));
-    fs::write(&path, b">one flag=0 multi=2.5 len=4\nAAAC\n>two flag=0 multi=3.0 len=4\nAACG\n>short flag=0 multi=9.0 len=2\nAA\n").unwrap();
+    fs::write(&path, CONTIGS_FASTA).unwrap();
     let _guard = TempFasta(path.clone());
     let output = run_core(&["contig2fastg", "3", path.to_str().unwrap()], b"");
     assert_success(&output);
-    assert_eq!(
-        output.stdout,
-        concat!(
-            ">NODE_1_length_4_cov_2.5000_ID_1:NODE_2_length_4_cov_3.0000_ID_3;\n",
-            "AAAC\n",
-            ">NODE_1_length_4_cov_2.5000_ID_1';\n",
-            "GTTT\n",
-            ">NODE_2_length_4_cov_3.0000_ID_3;\n",
-            "AACG\n",
-            ">NODE_2_length_4_cov_3.0000_ID_3':NODE_1_length_4_cov_2.5000_ID_1';\n",
-            "CGTT\n",
-        )
-        .as_bytes()
-    );
+    assert_eq!(output.stdout, FASTG_OUTPUT);
     assert!(output.stderr.is_empty());
+}
+
+fn compress(program: &str, input: &[u8]) -> Vec<u8> {
+    let mut child = Command::new(program)
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_success(&output);
+    output.stdout
+}
+
+#[test]
+fn readstat_decompresses_gzip_and_bzip2() {
+    let input = b">alpha description\nACG\nTN\n@beta comment\nAC\nGT\n+\nII\nII\n>gamma\nA\n";
+    for program in ["gzip", "bzip2"] {
+        let output = run_core(&["readstat"], &compress(program, input));
+        assert_success(&output);
+        assert_eq!(
+            output.stdout,
+            b"number reads: 3\ntotal size: 10\nlongest: 5\nshortest: 1\navg: 3.333333\n",
+            "{program}"
+        );
+        assert!(output.stderr.is_empty(), "{program}");
+    }
+}
+
+#[test]
+fn filterbylen_decompresses_gzip_and_bzip2() {
+    let input = b">short\nACGT\n>exact comment words\nACG\nTN\n>long\nACGTAC\n";
+    for program in ["gzip", "bzip2"] {
+        let output = run_core(&["filterbylen", "5"], &compress(program, input));
+        assert_success(&output);
+        assert_eq!(
+            output.stdout, b">exact comment words\nACGTN\n>long \nACGTAC\n",
+            "{program}"
+        );
+        assert_eq!(
+            output.stderr, b"2 contigs, total 11 bp, min 5 bp, max 6 bp, avg 5 bp, N50 6 bp\n",
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn contig2fastg_decompresses_gzip_and_bzip2() {
+    for program in ["gzip", "bzip2"] {
+        let path = std::env::temp_dir().join(format!(
+            "megahit-primitives-{}-{program}.fa",
+            std::process::id()
+        ));
+        fs::write(&path, compress(program, CONTIGS_FASTA)).unwrap();
+        let _guard = TempFasta(path.clone());
+        let output = run_core(&["contig2fastg", "3", path.to_str().unwrap()], b"");
+        assert_success(&output);
+        assert_eq!(output.stdout, FASTG_OUTPUT, "{program}");
+        assert!(output.stderr.is_empty(), "{program}");
+    }
+}
+
+#[test]
+fn compressed_commands_report_compressor_failures() {
+    for (program, malformed) in [
+        ("gzip", &b"\x1f\x8b\x08\x00broken"[..]),
+        ("bzip2", &b"BZh9broken"[..]),
+    ] {
+        for args in [&["readstat"][..], &["filterbylen", "5"][..]] {
+            let output = run_core(args, malformed);
+            assert!(!output.status.success(), "{program} {args:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("{program} decompression failed")),
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "megahit-malformed-{}-{program}.fa",
+            std::process::id()
+        ));
+        fs::write(&path, malformed).unwrap();
+        let _guard = TempFasta(path.clone());
+        let output = run_core(&["contig2fastg", "3", path.to_str().unwrap()], b"");
+        assert!(!output.status.success(), "{program}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("{program} decompression failed")),
+            "{program}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

@@ -1,3 +1,5 @@
+use std::io::BufRead;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackedSequence {
     words: Vec<u64>,
@@ -67,20 +69,31 @@ pub struct FastxRecord {
     pub sequence: Vec<u8>,
 }
 
-pub fn parse_fastx(input: &[u8]) -> Result<Vec<FastxRecord>, String> {
-    let lines: Vec<&[u8]> = input
-        .split(|byte| *byte == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        .collect();
-    let mut records = Vec::new();
-    let mut index = 0;
+pub struct FastxReader<R> {
+    reader: R,
+    pending_line: Option<Vec<u8>>,
+}
 
-    while index < lines.len() {
-        let line = lines[index];
-        if !matches!(line.first(), Some(b'>') | Some(b'@')) {
-            index += 1;
-            continue;
+impl<R: BufRead> FastxReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            pending_line: None,
         }
+    }
+
+    pub fn next_record(&mut self) -> Result<Option<FastxRecord>, String> {
+        let line = loop {
+            let line = match self.pending_line.take() {
+                Some(line) => Some(line),
+                None => read_fastx_line(&mut self.reader)?,
+            };
+            match line {
+                Some(line) if matches!(line.first(), Some(b'>') | Some(b'@')) => break line,
+                Some(_) => continue,
+                None => return Ok(None),
+            }
+        };
 
         let header = &line[1..];
         let separator = header.iter().position(|byte| byte.is_ascii_whitespace());
@@ -93,28 +106,27 @@ pub fn parse_fastx(input: &[u8]) -> Result<Vec<FastxRecord>, String> {
             comment: comment.to_vec(),
             sequence: Vec::new(),
         };
-        index += 1;
 
         let mut has_quality = false;
-        while index < lines.len() {
-            let line = lines[index];
+        while let Some(line) = read_fastx_line(&mut self.reader)? {
             if matches!(line.first(), Some(b'>') | Some(b'@')) {
+                self.pending_line = Some(line);
                 break;
             }
             if line.first() == Some(&b'+') {
                 has_quality = true;
-                index += 1;
                 break;
             }
-            record.sequence.extend_from_slice(line);
-            index += 1;
+            record.sequence.extend_from_slice(&line);
         }
 
         if has_quality {
             let mut quality_len = 0;
-            while index < lines.len() && quality_len < record.sequence.len() {
-                quality_len += lines[index].len();
-                index += 1;
+            while quality_len < record.sequence.len() {
+                let Some(line) = read_fastx_line(&mut self.reader)? else {
+                    break;
+                };
+                quality_len += line.len();
             }
             if quality_len != record.sequence.len() {
                 return Err(format!(
@@ -123,8 +135,33 @@ pub fn parse_fastx(input: &[u8]) -> Result<Vec<FastxRecord>, String> {
                 ));
             }
         }
+        Ok(Some(record))
+    }
+}
+
+fn read_fastx_line<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    if reader
+        .read_until(b'\n', &mut line)
+        .map_err(|error| error.to_string())?
+        == 0
+    {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(line))
+}
+
+pub fn parse_fastx(input: &[u8]) -> Result<Vec<FastxRecord>, String> {
+    let mut reader = FastxReader::new(input);
+    let mut records = Vec::new();
+    while let Some(record) = reader.next_record()? {
         records.push(record);
     }
-
     Ok(records)
 }
