@@ -920,6 +920,7 @@ fn row_producing_allocation_respects_batch_budget() {
     PEAK_ALLOCATED.store(before, Ordering::Relaxed);
     let read_count = count_read_buckets(&read_options).unwrap();
     let read_count_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert!(read_count.bucket_sizes.iter().sum::<usize>() > 0);
     assert!(read_count.parallel_workers > 1);
     assert!(
         read_count_peak <= read_count.estimated_peak_bytes + 65_536,
@@ -979,6 +980,7 @@ fn row_producing_allocation_respects_batch_budget() {
     PEAK_ALLOCATED.store(before, Ordering::Relaxed);
     let seq_count = count_sequence_buckets(&seq_options).unwrap();
     let seq_count_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert_eq!(seq_count.auxiliary_lookup_bytes, 0);
     assert!(seq_count.parallel_workers > 1);
     assert!(
         seq_count_peak <= seq_count.estimated_peak_bytes + 65_536,
@@ -1011,6 +1013,88 @@ fn row_producing_allocation_respects_batch_budget() {
         seq_stats.estimated_peak_bytes,
         read_stats.memory_passes,
         seq_stats.memory_passes
+    );
+    println!(
+        "row totals: read={} sequence={}",
+        read_count.bucket_sizes.iter().sum::<usize>(),
+        seq_count.bucket_sizes.iter().sum::<usize>()
+    );
+}
+
+#[test]
+fn mercy_sequence_count_tracks_preparation() {
+    const CHILD: &str = "MEGAHIT_SORTING_MERCY_COUNT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mercy_sequence_count_tracks_preparation",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    let temp = TempDir::new();
+    let edges = temp.path("mercy-edges");
+    let mut edge_data =
+        std::io::BufWriter::new(fs::File::create(suffixed(&edges, ".edges.0")).unwrap());
+    for value in 0..100_000_u32 {
+        edge_data.write_all(&value.to_le_bytes()).unwrap();
+        edge_data.write_all(&1_u32.to_le_bytes()).unwrap();
+    }
+    edge_data.flush().unwrap();
+    drop(edge_data);
+    fs::write(
+        suffixed(&edges, ".edges.info"),
+        "kmer_size 21\nwords_per_edge 2\nnum_files 1\nnum_buckets 0\nnum_edges 100000\nis_sorted 0\n",
+    )
+    .unwrap();
+    let candidate_library = temp.path("candidate-library");
+    build_library(&candidate_library, &[loop_300()[..100].to_vec()]);
+    let candidate = fs::read(suffixed(&candidate_library, ".bin")).unwrap();
+    let mut candidates =
+        std::io::BufWriter::new(fs::File::create(suffixed(&edges, ".cand")).unwrap());
+    for _ in 0..1000 {
+        candidates.write_all(&candidate).unwrap();
+    }
+    candidates.flush().unwrap();
+    drop(candidates);
+
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let stats = count_sequence_buckets(&Seq2SdbgOptions {
+        host_mem: 16_000_000.0,
+        n_threads: 4,
+        k: 21,
+        input_prefix: edges,
+        output_prefix: temp.path("mercy-count"),
+        mem_flag: 0,
+        need_mercy: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let measured = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert!(stats.bucket_sizes.iter().sum::<usize>() > 0);
+    assert!(stats.parallel_workers > 1);
+    assert!(stats.auxiliary_lookup_bytes > 0);
+    assert!(
+        measured <= stats.estimated_peak_bytes + 65_536,
+        "mercy counting measured {measured}, tracked {}",
+        stats.estimated_peak_bytes
+    );
+    assert!(measured <= 16_000_000);
+    println!(
+        "mercy count evidence: measured={} estimate={} auxiliary={} rows={}",
+        measured,
+        stats.estimated_peak_bytes,
+        stats.auxiliary_lookup_bytes,
+        stats.bucket_sizes.iter().sum::<usize>()
     );
 }
 

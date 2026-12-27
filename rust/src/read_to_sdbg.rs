@@ -147,25 +147,56 @@ impl PackedReads {
     }
 }
 
+fn prepare_read_solidity(
+    options: &Read2SdbgOptions,
+    reads: &mut PackedReads,
+    pool: &ThreadPool,
+    activity: &ParallelActivity,
+    resident_input_bytes: usize,
+) -> Result<(usize, usize, usize, usize), String> {
+    let mut solid_edges = 0;
+    let mut stage1_passes = 1;
+    let mut stage1_peak = resident_input_bytes + sorting_overhead(options.n_threads);
+    if options.solid_threshold > 1 {
+        let (edges, passes, peak) =
+            collect_solid_edges(options, reads, pool, activity, resident_input_bytes)?;
+        solid_edges = edges;
+        stage1_passes = passes;
+        stage1_peak = peak;
+    } else {
+        create_mercy_files(&options.output_prefix, mercy_file_count(reads.len()))?;
+    }
+    let mercy_edges = if options.need_mercy && options.solid_threshold > 1 {
+        add_mercy_edges(options, reads)?
+    } else {
+        0
+    };
+    Ok((solid_edges, stage1_passes, stage1_peak, mercy_edges))
+}
+
 pub fn count_read_buckets(options: &Read2SdbgOptions) -> Result<BucketCountStats, String> {
     validate(options)?;
     let collection = SequenceLibCollection::read(&options.read_lib_file)?;
-    let reads = PackedReads::new(collection, options.solid_threshold);
+    let mut reads = PackedReads::new(collection, options.solid_threshold);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(options.n_threads)
         .build()
         .map_err(|error| error.to_string())?;
     let activity = ParallelActivity::default();
     let resident_input_bytes = reads.resident_bytes();
+    let (_, _, stage1_peak, _) =
+        prepare_read_solidity(options, &mut reads, &pool, &activity, resident_input_bytes)?;
     let bucket_sizes = parallel_read_bucket_sizes(options, &reads, &pool, &activity);
+    let counting_peak = resident_input_bytes
+        + 3 * NUM_BUCKETS * size_of::<usize>()
+        + options.n_threads.max(1) * 131_072
+        + 65_536;
     Ok(BucketCountStats {
         bucket_sizes: bucket_sizes.to_vec(),
         parallel_workers: activity.peak(),
         resident_input_bytes,
-        estimated_peak_bytes: resident_input_bytes
-            + 3 * NUM_BUCKETS * size_of::<usize>()
-            + options.n_threads.max(1) * 131_072
-            + 65_536,
+        estimated_peak_bytes: stage1_peak.max(counting_peak),
+        auxiliary_lookup_bytes: 0,
     })
 }
 
@@ -179,23 +210,8 @@ pub fn run(options: &Read2SdbgOptions) -> Result<Read2SdbgStats, String> {
         .map_err(|error| error.to_string())?;
     let activity = ParallelActivity::default();
     let resident_input_bytes = reads.resident_bytes();
-    let mut solid_edges = 0;
-    let mut stage1_passes = 1;
-    let mut stage1_peak = resident_input_bytes + sorting_overhead(options.n_threads);
-    if options.solid_threshold > 1 {
-        let (edges, passes, peak) =
-            collect_solid_edges(options, &mut reads, &pool, &activity, resident_input_bytes)?;
-        solid_edges = edges;
-        stage1_passes = passes;
-        stage1_peak = peak;
-    } else {
-        create_mercy_files(&options.output_prefix, mercy_file_count(reads.len()))?;
-    }
-    let mercy_edges = if options.need_mercy && options.solid_threshold > 1 {
-        add_mercy_edges(options, &mut reads)?
-    } else {
-        0
-    };
+    let (solid_edges, stage1_passes, stage1_peak, mercy_edges) =
+        prepare_read_solidity(options, &mut reads, &pool, &activity, resident_input_bytes)?;
 
     let bucket_sizes = parallel_read_bucket_sizes(options, &reads, &pool, &activity);
     let row_bytes = estimated_row_bytes::<BwtRow>(options.k);

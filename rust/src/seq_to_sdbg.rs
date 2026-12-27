@@ -109,6 +109,7 @@ pub struct BucketCountStats {
     pub parallel_workers: usize,
     pub resident_input_bytes: usize,
     pub estimated_peak_bytes: usize,
+    pub auxiliary_lookup_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -186,7 +187,7 @@ pub fn count_sequence_buckets(options: &Seq2SdbgOptions) -> Result<BucketCountSt
         .build()
         .map_err(|error| error.to_string())?;
     let activity = ParallelActivity::default();
-    let (sequences, _, _) = prepare_sequences(options, &pool, &activity)?;
+    let (sequences, _, auxiliary_lookup_bytes) = prepare_sequences(options, &pool, &activity)?;
     let resident_input_bytes = sequence_resident_bytes(&sequences);
     let bucket_sizes = parallel_sequence_bucket_sizes(&sequences, options.k, &pool, &activity);
     Ok(BucketCountStats {
@@ -194,9 +195,11 @@ pub fn count_sequence_buckets(options: &Seq2SdbgOptions) -> Result<BucketCountSt
         parallel_workers: activity.peak(),
         resident_input_bytes,
         estimated_peak_bytes: resident_input_bytes
+            + auxiliary_lookup_bytes
             + 3 * NUM_BUCKETS * size_of::<usize>()
             + options.n_threads.max(1) * 131_072
             + 65_536,
+        auxiliary_lookup_bytes,
     })
 }
 
@@ -223,6 +226,9 @@ fn prepare_sequences(
                 .iter()
                 .map(|candidate| candidate.capacity())
                 .sum::<usize>();
+        let max_candidate_len = candidates.iter().map(Vec::len).max().unwrap_or(0);
+        auxiliary_lookup_bytes +=
+            options.n_threads.max(1) * (2 * max_candidate_len + 4 * (options.k + 1) + 64);
         let additions = pool.install(|| {
             candidates
                 .into_par_iter()
@@ -232,6 +238,17 @@ fn prepare_sequences(
                 })
                 .collect::<Vec<_>>()
         });
+        auxiliary_lookup_bytes += additions.capacity() * size_of::<Vec<SequenceRecord>>()
+            + additions
+                .iter()
+                .map(|records| {
+                    records.capacity() * size_of::<SequenceRecord>()
+                        + records
+                            .iter()
+                            .map(|record| record.sequence.capacity())
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
         mercy_edges = additions.iter().map(Vec::len).sum();
         for mut addition in additions {
             sequences.append(&mut addition);
