@@ -1,10 +1,12 @@
 use megahit::io::{Input, finish_input};
+use megahit::kmer_counter::{KmerCounterOptions, count as count_kmers};
 use megahit::read_lib::SequenceLibCollection;
 use megahit::sequence::FastxReader;
 use megahit::{MAX_K, PACKAGE_VERSION};
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -34,6 +36,7 @@ fn run() -> Result<(), String> {
         "checkbmi2" => println!("{}", u8::from(has_bmi2())),
         "readstat" => readstat(args)?,
         "buildlib" => buildlib(args)?,
+        "count" => count(args)?,
         "filterbylen" => filterbylen(args)?,
         "contig2fastg" => contig2fastg(args)?,
         _ => {
@@ -51,6 +54,7 @@ fn show_help() {
          \x20      contig2fastg   convert MEGAHIT's k*.contigs.fa to fastg format\n\
          \x20      readstat       calculate read stats (# of reads, bases, longest, shortest, average)\n\
          \x20      buildlib       build read library\n\
+         \x20      count          kmer counting\n\
          \x20      filterbylen    filter contigs by length\n\
          \x20      checkcpu       check whether the run-time CPU supports POPCNT and BMI2\n\
          \x20      checkpopcnt    check whether the run-time CPU supports POPCNT\n\
@@ -85,6 +89,91 @@ fn buildlib(args: &[String]) -> Result<(), String> {
         return Err("Usage buildlib <read_lib_file> <out_prefix>".to_string());
     }
     SequenceLibCollection::build(&args[0], &args[1])
+}
+
+fn count(args: &[String]) -> Result<(), String> {
+    let mut options = KmerCounterOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let (name, inline_value) = match args[index].split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (args[index].as_str(), None),
+        };
+        index += 1;
+        if !matches!(
+            name,
+            "-k" | "--kmer_k"
+                | "-m"
+                | "--min_kmer_frequency"
+                | "--host_mem"
+                | "--num_cpu_threads"
+                | "--read_lib_file"
+                | "--output_prefix"
+                | "--mem_flag"
+        ) {
+            return Err(format!("count: unknown option {name}"));
+        }
+        let value = count_option_value(args, &mut index, inline_value, name)?;
+        match name {
+            "-k" | "--kmer_k" => {
+                options.k = value
+                    .parse()
+                    .map_err(|_| "count: invalid kmer size".to_string())?;
+            }
+            "-m" | "--min_kmer_frequency" => {
+                options.solid_threshold = value
+                    .parse()
+                    .map_err(|_| "count: invalid minimum k-mer frequency".to_string())?;
+            }
+            "--host_mem" => {
+                options.host_mem = value
+                    .parse()
+                    .map_err(|_| "count: invalid host memory".to_string())?;
+            }
+            "--num_cpu_threads" => {
+                options.n_threads = value
+                    .parse()
+                    .map_err(|_| "count: invalid thread count".to_string())?;
+            }
+            "--read_lib_file" => options.read_lib_file = PathBuf::from(value),
+            "--output_prefix" => options.output_prefix = PathBuf::from(value),
+            "--mem_flag" => {
+                options.mem_flag = value
+                    .parse()
+                    .map_err(|_| "count: invalid memory flag".to_string())?;
+            }
+            _ => unreachable!(),
+        }
+    }
+    if options.read_lib_file.as_os_str().is_empty() {
+        return Err("No read library configuration file!".to_string());
+    }
+    if options.host_mem == 0.0 {
+        return Err("Please specify the host memory!".to_string());
+    }
+    let stats = count_kmers(&options)?;
+    eprintln!(
+        "Total number of candidate reads: {} ({})",
+        stats.candidate_reads, stats.reads_with_tips
+    );
+    eprintln!("Total number of solid edges: {}", stats.solid_edges);
+    Ok(())
+}
+
+fn count_option_value<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    inline_value: Option<&'a str>,
+    name: &str,
+) -> Result<&'a str, String> {
+    if let Some(value) = inline_value {
+        return Ok(value);
+    }
+    let value = args
+        .get(*index)
+        .ok_or_else(|| format!("count: option {name} requires an argument"))?;
+    *index += 1;
+    Ok(value)
 }
 
 fn readstat(args: &[String]) -> Result<(), String> {
