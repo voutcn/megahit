@@ -80,6 +80,25 @@ impl SequencePackage {
         self.start_position(sequence_id + 1) - self.start_position(sequence_id)
     }
 
+    pub fn sequence_start(&self, sequence_id: usize) -> usize {
+        assert!(
+            sequence_id < self.seq_count(),
+            "sequence index out of bounds"
+        );
+        self.start_position(sequence_id)
+    }
+
+    pub fn packed_base_at(&self, sequence_id: usize, index: usize) -> u8 {
+        assert!(index < self.sequence_length(sequence_id));
+        self.base_at(self.start_position(sequence_id) + index) as u8
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.words.capacity() * size_of::<u32>()
+            + self.start_positions.capacity() * size_of::<usize>()
+            + self.pos_to_id.capacity() * size_of::<usize>()
+    }
+
     pub fn append_string_sequence(&mut self, sequence: &[u8]) {
         if sequence.is_empty() {
             self.append_string_sequence(b"A");

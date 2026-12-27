@@ -1,8 +1,12 @@
 use crate::io::{Input, finish_input};
 use crate::read_lib::SequencePackage;
 use crate::sdbg::MAX_MULTIPLICITY;
-use crate::seq_to_sdbg::{read_binary_sequences, reverse_complement, suffixed_path};
+use crate::seq_to_sdbg::{
+    ParallelActivity, read_binary_sequences, reverse_complement, suffixed_path,
+};
 use crate::sequence::FastxReader;
+use rayon::ThreadPool;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -38,6 +42,7 @@ pub struct IterateStats {
     pub total_reads: usize,
     pub aligned_reads: usize,
     pub iterative_edges: usize,
+    pub parallel_workers: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -137,6 +142,50 @@ impl ContigFlankIndex {
                 .collect::<Vec<_>>();
             if self.process_read(&read, out) {
                 num_aligned_reads += 1;
+            }
+        }
+        num_aligned_reads
+    }
+
+    fn find_next_kmers_from_reads_parallel(
+        &self,
+        seq_pkg: &SequencePackage,
+        out: &mut KmerCollector,
+        pool: &ThreadPool,
+        activity: &ParallelActivity,
+    ) -> usize {
+        if self.hash_index.is_empty() {
+            return 0;
+        }
+        let mut num_aligned_reads = 0;
+        for chunk_start in (0..seq_pkg.seq_count()).step_by(64) {
+            let end = (chunk_start + 64).min(seq_pkg.seq_count());
+            let partials = pool.install(|| {
+                (chunk_start..end)
+                    .into_par_iter()
+                    .map(|seq_id| {
+                        let _active = activity.enter();
+                        let length = seq_pkg.sequence_length(seq_id);
+                        let mut local = KmerCollector::new(out.k, PathBuf::new());
+                        if length < self.k + self.step + 1 {
+                            return (false, local);
+                        }
+                        let words = seq_pkg.fetch_sequence(seq_id);
+                        let read = (0..length)
+                            .map(|index| {
+                                let shift = 2 * (15 - index % 16);
+                                ((words[index / 16] >> shift) & 3) as u8
+                            })
+                            .collect::<Vec<_>>();
+                        (self.process_read(&read, &mut local), local)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (aligned, local) in partials {
+                num_aligned_reads += usize::from(aligned);
+                for (kmer, multiplicity) in local.collection {
+                    out.insert(kmer, multiplicity);
+                }
             }
         }
         num_aligned_reads
@@ -324,18 +373,25 @@ pub fn run(options: &IterateOptions) -> Result<IterateStats, String> {
             .collect::<Vec<_>>();
         reads.append_string_sequence(&ascii);
     }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(options.num_cpu_threads)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let activity = ParallelActivity::default();
     let mut collector = KmerCollector::new(
         options.kmer_k + options.step + 1,
         options.output_prefix.clone(),
     );
     let total_reads = reads.seq_count();
-    let aligned_reads = index.find_next_kmers_from_reads(&reads, &mut collector);
+    let aligned_reads =
+        index.find_next_kmers_from_reads_parallel(&reads, &mut collector, &pool, &activity);
     let iterative_edges = collector.len();
     collector.flush_to_file()?;
     Ok(IterateStats {
         total_reads,
         aligned_reads,
         iterative_edges,
+        parallel_workers: activity.peak(),
     })
 }
 

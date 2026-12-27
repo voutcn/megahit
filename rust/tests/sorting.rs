@@ -1,14 +1,41 @@
+use megahit::iterate::{IterateOptions, run as run_iteration};
 use megahit::read_lib::SequenceLibCollection;
 use megahit::read_to_sdbg::{Read2SdbgOptions, run as run_read};
 use megahit::sdbg::MAX_MULTIPLICITY;
 use megahit::seq_to_sdbg::{Seq2SdbgOptions, run as run_seq};
 use megahit::sequence::parse_fastx;
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct CountingAllocator;
+
+static CURRENT_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static PEAK_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            let current =
+                CURRENT_ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK_ALLOCATED.fetch_max(current, Ordering::Relaxed);
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) };
+        CURRENT_ALLOCATED.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 const READ_GRAPH_RECORDS: &str = "64080 0 0 2 1 0\n59715 0 8 1 0 0\n58618 0 10 1 0 0\n42254 0 12 1 0 0\n37945 0 14 1 0 0\n37865 0 16 1 0 0\n20708 0 18 1 0 0\n20389 0 20 1 0 0\n17299 0 22 1 0 0\n16020 0 24 1 0 0\n14654 0 26 1 0 0\n3663 0 28 1 0 0\n";
 
@@ -575,6 +602,267 @@ fn low_memory_batches_preserve_cpp_artifacts() {
     assert_eq!(
         fs::read(suffixed(&seq_output, ".sdbg_info")).unwrap(),
         fs::read(suffixed(&single_output, ".sdbg_info")).unwrap()
+    );
+}
+
+fn decoded_iterative_edges(prefix: &Path) -> Vec<Vec<u8>> {
+    let info = fs::read_to_string(suffixed(prefix, ".edges.info")).unwrap();
+    let words_per_edge = info
+        .lines()
+        .find_map(|line| line.strip_prefix("words_per_edge "))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let data = fs::read(suffixed(prefix, ".edges.0")).unwrap();
+    assert_eq!(data.len() % (words_per_edge * 4), 0);
+    let mut records = data
+        .chunks_exact(words_per_edge * 4)
+        .map(|record| record.to_vec())
+        .collect::<Vec<_>>();
+    records.sort();
+    records
+}
+
+#[test]
+fn rayon_workers_preserve_multirecord_semantics() {
+    let temp = TempDir::new();
+    let library = temp.path("graph-library");
+    build_library(&library, &vec![b"AACCGGTTACGTAACCGGTT".to_vec(); 2]);
+    let read_output = temp.path("read-parallel");
+    let read_stats = run_read(&Read2SdbgOptions {
+        k: 9,
+        solid_threshold: 2,
+        host_mem: 1_000_000_000.0,
+        n_threads: 4,
+        read_lib_file: library,
+        output_prefix: read_output.clone(),
+        mem_flag: 1,
+        need_mercy: false,
+    })
+    .unwrap();
+    assert!(read_stats.parallel_workers > 1);
+    let read_single = temp.path("read-single");
+    run_read(&Read2SdbgOptions {
+        k: 9,
+        solid_threshold: 2,
+        host_mem: 1_000_000_000.0,
+        n_threads: 1,
+        read_lib_file: temp.path("graph-library"),
+        output_prefix: read_single.clone(),
+        mem_flag: 1,
+        need_mercy: false,
+    })
+    .unwrap();
+    assert_sdbg(&read_single, 9, 1, READ_GRAPH_RECORDS, READ_GRAPH_DATA);
+    assert_eq!(decoded_sdbg(&read_output), decoded_sdbg(&read_single));
+
+    let contigs = temp.path("contigs.fa");
+    write_contigs(
+        &contigs,
+        &[("plain", "AACCGGTTACGTAACCGGTT", "flag=0 multi=2.0")],
+    );
+    let bubbles = temp.path("bubbles.fa");
+    write_contigs(&bubbles, &[]);
+    let seq_parallel = temp.path("seq-parallel");
+    let seq_stats = run_seq(&Seq2SdbgOptions {
+        host_mem: 1_000_000_000.0,
+        n_threads: 4,
+        k: 9,
+        contig: contigs.clone(),
+        bubble_seq: bubbles.clone(),
+        output_prefix: seq_parallel.clone(),
+        mem_flag: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(seq_stats.parallel_workers > 1);
+    let seq_single = temp.path("seq-single");
+    run_seq(&Seq2SdbgOptions {
+        host_mem: 1_000_000_000.0,
+        n_threads: 1,
+        k: 9,
+        contig: contigs.clone(),
+        bubble_seq: bubbles.clone(),
+        output_prefix: seq_single.clone(),
+        mem_flag: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(decoded_sdbg(&seq_parallel), decoded_sdbg(&seq_single));
+
+    let sequence = String::from_utf8(loop_300()).unwrap();
+    let reads = temp.path("iterate-reads");
+    build_library(&reads, &vec![sequence.as_bytes().to_vec(); 8]);
+    let mut owned = Vec::new();
+    for position in (0..=40).step_by(4) {
+        owned.push((
+            format!("left-{position}"),
+            sequence[position..position + 11].to_string(),
+            "flag=0 multi=1.0".to_string(),
+        ));
+        owned.push((
+            format!("shifted-{position}"),
+            sequence[position + 1..position + 12].to_string(),
+            "flag=0 multi=1.0".to_string(),
+        ));
+    }
+    let records = owned
+        .iter()
+        .map(|(name, sequence, comment)| (name.as_str(), sequence.as_str(), comment.as_str()))
+        .collect::<Vec<_>>();
+    let iterate_contigs = temp.path("iterate-contigs.fa");
+    write_contigs(&iterate_contigs, &records);
+    let iterate_single = temp.path("iterate-single");
+    let single_stats = run_iteration(&IterateOptions {
+        contig_file: iterate_contigs.clone(),
+        bubble_file: bubbles.clone(),
+        read_file: suffixed(&reads, ".bin"),
+        num_cpu_threads: 1,
+        kmer_k: 9,
+        step: 2,
+        output_prefix: iterate_single.clone(),
+    })
+    .unwrap();
+    assert!(single_stats.iterative_edges > 1);
+    let iterate_parallel = temp.path("iterate-parallel");
+    let parallel_stats = run_iteration(&IterateOptions {
+        contig_file: iterate_contigs.clone(),
+        bubble_file: bubbles.clone(),
+        read_file: suffixed(&reads, ".bin"),
+        num_cpu_threads: 4,
+        kmer_k: 9,
+        step: 2,
+        output_prefix: iterate_parallel.clone(),
+    })
+    .unwrap();
+    assert!(parallel_stats.parallel_workers > 1);
+    assert_eq!(single_stats.aligned_reads, parallel_stats.aligned_reads);
+    assert_eq!(single_stats.iterative_edges, parallel_stats.iterative_edges);
+    assert_eq!(
+        decoded_iterative_edges(&iterate_single),
+        decoded_iterative_edges(&iterate_parallel)
+    );
+    let iterate_repeated = temp.path("iterate-repeated");
+    run_iteration(&IterateOptions {
+        contig_file: iterate_contigs,
+        bubble_file: bubbles,
+        read_file: suffixed(&reads, ".bin"),
+        num_cpu_threads: 4,
+        kmer_k: 9,
+        step: 2,
+        output_prefix: iterate_repeated.clone(),
+    })
+    .unwrap();
+    assert_eq!(
+        fs::read(suffixed(&iterate_parallel, ".edges.0")).unwrap(),
+        fs::read(suffixed(&iterate_repeated, ".edges.0")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(suffixed(&iterate_parallel, ".edges.info")).unwrap(),
+        fs::read_to_string(suffixed(&iterate_repeated, ".edges.info")).unwrap()
+    );
+}
+
+#[test]
+fn measured_allocation_tracks_packed_inputs() {
+    const CHILD: &str = "MEGAHIT_SORTING_ALLOCATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "measured_allocation_tracks_packed_inputs",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    let temp = TempDir::new();
+    let library = temp.path("short-library");
+    let mut binary = std::io::BufWriter::new(fs::File::create(suffixed(&library, ".bin")).unwrap());
+    for _ in 0..100_000 {
+        binary.write_all(&100_u32.to_le_bytes()).unwrap();
+        for _ in 0..7 {
+            binary.write_all(&0_u32.to_le_bytes()).unwrap();
+        }
+    }
+    binary.flush().unwrap();
+    drop(binary);
+    fs::write(
+        suffixed(&library, ".lib_info"),
+        "10000000 100000\nshort\n0 100000 100 0\n",
+    )
+    .unwrap();
+
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let output = temp.path("read-allocation");
+    let read_stats = run_read(&Read2SdbgOptions {
+        k: 255,
+        solid_threshold: 2,
+        host_mem: 1_000_000_000.0,
+        n_threads: 4,
+        read_lib_file: library,
+        output_prefix: output,
+        mem_flag: 1,
+        need_mercy: false,
+    })
+    .unwrap();
+    let read_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert!(read_stats.resident_input_bytes <= 5_000_000);
+    assert!(
+        read_peak <= read_stats.estimated_peak_bytes + 65_536,
+        "measured {read_peak}, tracked {}",
+        read_stats.estimated_peak_bytes
+    );
+
+    let edges = temp.path("unique-edges");
+    let mut edge_data =
+        std::io::BufWriter::new(fs::File::create(suffixed(&edges, ".edges.0")).unwrap());
+    for value in 0..100_000_u32 {
+        edge_data.write_all(&value.to_le_bytes()).unwrap();
+        edge_data.write_all(&1_u32.to_le_bytes()).unwrap();
+    }
+    edge_data.flush().unwrap();
+    drop(edge_data);
+    fs::write(
+        suffixed(&edges, ".edges.info"),
+        "kmer_size 21\nwords_per_edge 2\nnum_files 1\nnum_buckets 0\nnum_edges 100000\nis_sorted 0\n",
+    )
+    .unwrap();
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let output = temp.path("seq-allocation");
+    let seq_stats = run_seq(&Seq2SdbgOptions {
+        host_mem: 1_000_000_000.0,
+        n_threads: 4,
+        k: 255,
+        input_prefix: edges,
+        output_prefix: output,
+        mem_flag: 1,
+        need_mercy: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let seq_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert_eq!(seq_stats.auxiliary_lookup_bytes, 0);
+    assert!(
+        seq_peak <= seq_stats.estimated_peak_bytes + 65_536,
+        "measured {seq_peak}, tracked {}",
+        seq_stats.estimated_peak_bytes
+    );
+    println!(
+        "allocation evidence: read input={} read peak={} read estimate={} seq peak={} seq estimate={}",
+        read_stats.resident_input_bytes,
+        read_peak,
+        read_stats.estimated_peak_bytes,
+        seq_peak,
+        seq_stats.estimated_peak_bytes
     );
 }
 

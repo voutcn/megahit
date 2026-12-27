@@ -1,16 +1,19 @@
 use crate::MAX_K;
-use crate::read_lib::SequenceLibCollection;
-use crate::sdbg::MAX_MULTIPLICITY;
+use crate::read_lib::{SequenceLib, SequenceLibCollection};
+use crate::sdbg::{MAX_MULTIPLICITY, SdbgBucketRecord};
 use crate::seq_to_sdbg::{
-    BwtRow, NUM_BUCKETS, RowMultiplicity, SdbgBuildStats, SdbgWriter, bounded_bucket_batches,
-    bucket_for, compact_base, reverse_complement, suffixed_path,
+    BwtRow, NUM_BUCKETS, ParallelActivity, RowMultiplicity, SdbgBuildStats, SdbgWriter,
+    bounded_bucket_batches, bucket_for, reverse_complement, suffixed_path,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use rayon::ThreadPool;
+use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 const SENTINEL: u8 = 4;
+const READ_CHUNK: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct Read2SdbgOptions {
@@ -45,6 +48,9 @@ pub struct Read2SdbgStats {
     pub mercy_edges: usize,
     pub sdbg: SdbgBuildStats,
     pub memory_passes: usize,
+    pub parallel_workers: usize,
+    pub resident_input_bytes: usize,
+    pub estimated_peak_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -58,108 +64,272 @@ struct ReadRow {
     strand: u8,
 }
 
+struct BitVector {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl BitVector {
+    fn new(len: usize) -> Self {
+        Self {
+            words: vec![0; len.div_ceil(64)],
+            len,
+        }
+    }
+
+    fn get(&self, index: usize) -> bool {
+        assert!(index < self.len);
+        self.words[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    fn set(&mut self, index: usize) {
+        assert!(index < self.len);
+        self.words[index / 64] |= 1 << (index % 64);
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.words.capacity() * size_of::<u64>()
+    }
+}
+
+struct PackedReads {
+    collection: SequenceLibCollection,
+    solid: BitVector,
+}
+
+impl PackedReads {
+    fn new(collection: SequenceLibCollection, solid_threshold: u32) -> Self {
+        let solid_bits = if solid_threshold > 1 {
+            collection.package.base_count()
+        } else {
+            0
+        };
+        Self {
+            collection,
+            solid: BitVector::new(solid_bits),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.collection.package.seq_count()
+    }
+
+    fn read_len(&self, read_id: usize) -> usize {
+        self.collection.package.sequence_length(read_id)
+    }
+
+    fn base(&self, read_id: usize, index: usize) -> u8 {
+        let len = self.read_len(read_id);
+        self.collection
+            .package
+            .packed_base_at(read_id, len - 1 - index)
+    }
+
+    fn full_offset(&self, read_id: usize) -> usize {
+        self.collection.package.sequence_start(read_id)
+    }
+
+    fn read_id_at(&self, full_offset: usize) -> usize {
+        self.collection.package.get_seq_id(full_offset)
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.collection.package.allocated_bytes()
+            + self.collection.libraries.capacity() * size_of::<SequenceLib>()
+            + self
+                .collection
+                .libraries
+                .iter()
+                .map(|library| library.description.capacity())
+                .sum::<usize>()
+            + self.solid.allocated_bytes()
+    }
+}
+
 pub fn run(options: &Read2SdbgOptions) -> Result<Read2SdbgStats, String> {
     validate(options)?;
     let collection = SequenceLibCollection::read(&options.read_lib_file)?;
-    let mut reads = Vec::with_capacity(collection.package.seq_count());
-    let mut full_offsets = Vec::with_capacity(collection.package.seq_count());
-    let mut total_bases = 0;
-    for read_id in 0..collection.package.seq_count() {
-        let length = collection.package.sequence_length(read_id);
-        let words = collection.package.fetch_sequence(read_id);
-        let mut read = (0..length)
-            .map(|index| compact_base(&words, index))
-            .collect::<Vec<_>>();
-        read.reverse();
-        full_offsets.push(total_bases);
-        total_bases += length;
-        reads.push(read);
-    }
-    let num_mercy_files = mercy_file_count(reads.len());
-    let mut is_solid = vec![false; total_bases];
+    let mut reads = PackedReads::new(collection, options.solid_threshold);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(options.n_threads)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let activity = ParallelActivity::default();
+    let resident_input_bytes = reads.resident_bytes();
     let mut solid_edges = 0;
     let mut stage1_passes = 1;
+    let mut stage1_peak = resident_input_bytes + sorting_overhead(options.n_threads);
     if options.solid_threshold > 1 {
-        (solid_edges, stage1_passes) = collect_solid_edges(
-            options,
-            &reads,
-            &full_offsets,
-            num_mercy_files,
-            &mut is_solid,
-        )?;
+        let (edges, passes, peak) =
+            collect_solid_edges(options, &mut reads, &pool, &activity, resident_input_bytes)?;
+        solid_edges = edges;
+        stage1_passes = passes;
+        stage1_peak = peak;
     } else {
-        create_mercy_files(&options.output_prefix, num_mercy_files)?;
+        create_mercy_files(&options.output_prefix, mercy_file_count(reads.len()))?;
     }
     let mercy_edges = if options.need_mercy && options.solid_threshold > 1 {
-        add_mercy_edges(
-            options,
-            &reads,
-            &full_offsets,
-            num_mercy_files,
-            &mut is_solid,
-        )?
+        add_mercy_edges(options, &mut reads)?
     } else {
         0
     };
 
-    let mut bucket_sizes = [0_usize; NUM_BUCKETS];
-    for_each_read_bwt_row(options, &reads, &full_offsets, &is_solid, |s, _| {
-        bucket_sizes[bucket_for(&s)] += 1
-    });
+    let bucket_sizes = parallel_read_bucket_sizes(options, &reads, &pool, &activity);
+    let row_bytes = estimated_row_bytes::<BwtRow>(options.k);
+    let memory_for_data = resident_input_bytes + sorting_overhead(options.n_threads);
     let batches = bounded_bucket_batches(
         &bucket_sizes,
         options.host_mem,
         options.mem_flag,
         options.n_threads,
-        size_of::<BwtRow>() + options.k + 64,
-        total_bases + total_bases / 8 + full_offsets.len() * size_of::<usize>(),
+        2 * row_bytes,
+        memory_for_data,
     );
+    let stage2_peak = resident_input_bytes
+        + sorting_overhead(options.n_threads)
+        + 2 * largest_batch(&batches, &bucket_sizes) * row_bytes;
     let mut writer = SdbgWriter::new(&options.output_prefix, options.k, options.n_threads)?;
     for batch in batches {
-        let mut groups = BTreeMap::<Vec<u8>, Vec<BwtRow>>::new();
-        for_each_read_bwt_row(options, &reads, &full_offsets, &is_solid, |s, row| {
-            if batch.contains(&bucket_for(&s)) {
-                groups.entry(s).or_default().push(row);
-            }
-        });
+        let selected = selection_table(&batch);
+        let groups = parallel_read_groups(options, &reads, &pool, &activity, &selected);
         writer.write_groups(groups, RowMultiplicity::GroupSize)?;
     }
-    let sdbg = writer.finish()?;
+    let mut sdbg = writer.finish()?;
+    let parallel_workers = activity.peak().max(sdbg.parallel_workers);
+    sdbg.parallel_workers = parallel_workers;
     let memory_passes = stage1_passes + sdbg.memory_passes;
     Ok(Read2SdbgStats {
         solid_edges,
         mercy_edges,
         sdbg,
         memory_passes,
+        parallel_workers,
+        resident_input_bytes,
+        estimated_peak_bytes: stage1_peak.max(stage2_peak),
     })
 }
 
-fn for_each_read_bwt_row(
+fn sorting_overhead(n_threads: usize) -> usize {
+    NUM_BUCKETS * (size_of::<usize>() + size_of::<SdbgBucketRecord>())
+        + n_threads.max(1) * 131_072
+        + 65_536
+}
+
+fn estimated_row_bytes<T>(k: usize) -> usize {
+    2 * size_of::<T>() + 2 * k + 512
+}
+
+fn largest_batch(batches: &[Vec<usize>], bucket_sizes: &[usize; NUM_BUCKETS]) -> usize {
+    batches
+        .iter()
+        .map(|batch| batch.iter().map(|bucket| bucket_sizes[*bucket]).sum())
+        .max()
+        .unwrap_or(0)
+}
+
+fn selection_table(batch: &[usize]) -> [bool; NUM_BUCKETS] {
+    let mut selected = [false; NUM_BUCKETS];
+    for bucket in batch {
+        selected[*bucket] = true;
+    }
+    selected
+}
+
+fn parallel_read_bucket_sizes(
     options: &Read2SdbgOptions,
-    reads: &[Vec<u8>],
-    full_offsets: &[usize],
-    is_solid: &[bool],
+    reads: &PackedReads,
+    pool: &ThreadPool,
+    activity: &ParallelActivity,
+) -> [usize; NUM_BUCKETS] {
+    let mut sizes = [0_usize; NUM_BUCKETS];
+    for chunk_start in (0..reads.len()).step_by(READ_CHUNK) {
+        let end = (chunk_start + READ_CHUNK).min(reads.len());
+        let partials = pool.install(|| {
+            (chunk_start..end)
+                .into_par_iter()
+                .map(|read_id| {
+                    let _active = activity.enter();
+                    let mut local = BTreeMap::<usize, usize>::new();
+                    for_each_read_bwt_row_at(options, reads, read_id, |s, _| {
+                        *local.entry(bucket_for(&s)).or_default() += 1;
+                    });
+                    local
+                })
+                .collect::<Vec<_>>()
+        });
+        for local in partials {
+            for (bucket, count) in local {
+                sizes[bucket] += count;
+            }
+        }
+    }
+    sizes
+}
+
+fn parallel_read_groups(
+    options: &Read2SdbgOptions,
+    reads: &PackedReads,
+    pool: &ThreadPool,
+    activity: &ParallelActivity,
+    selected: &[bool; NUM_BUCKETS],
+) -> BTreeMap<Vec<u8>, Vec<BwtRow>> {
+    let mut groups = BTreeMap::new();
+    for chunk_start in (0..reads.len()).step_by(READ_CHUNK) {
+        let end = (chunk_start + READ_CHUNK).min(reads.len());
+        let partials = pool.install(|| {
+            (chunk_start..end)
+                .into_par_iter()
+                .map(|read_id| {
+                    let _active = activity.enter();
+                    let mut local = BTreeMap::<Vec<u8>, Vec<BwtRow>>::new();
+                    for_each_read_bwt_row_at(options, reads, read_id, |s, row| {
+                        if selected[bucket_for(&s)] {
+                            local.entry(s).or_default().push(row);
+                        }
+                    });
+                    local
+                })
+                .collect::<Vec<_>>()
+        });
+        for local in partials {
+            merge_groups(&mut groups, local);
+        }
+    }
+    groups
+}
+
+fn merge_groups<T>(groups: &mut BTreeMap<Vec<u8>, Vec<T>>, local: BTreeMap<Vec<u8>, Vec<T>>) {
+    for (s, mut rows) in local {
+        groups.entry(s).or_default().append(&mut rows);
+    }
+}
+
+fn for_each_read_bwt_row_at(
+    options: &Read2SdbgOptions,
+    reads: &PackedReads,
+    read_id: usize,
     mut callback: impl FnMut(Vec<u8>, BwtRow),
 ) {
-    for (read_id, read) in reads.iter().enumerate() {
-        if read.len() < options.k + 1 {
+    let read_len = reads.read_len(read_id);
+    if read_len < options.k + 1 {
+        return;
+    }
+    let full_offset = reads.full_offset(read_id);
+    for offset in 0..=read_len - options.k - 1 {
+        let for_sure_solid = options.solid_threshold == 1;
+        if !for_sure_solid && !reads.solid.get(full_offset + offset) {
             continue;
         }
-        let full_offset = full_offsets[read_id];
-        for offset in 0..=read.len() - options.k - 1 {
-            let for_sure_solid = options.solid_threshold == 1;
-            if !for_sure_solid && !is_solid[full_offset + offset] {
-                continue;
-            }
-            let solid = |position: usize| for_sure_solid || is_solid[full_offset + position];
-            let left = offset == 0 || !solid(offset - 1);
-            let right = offset + options.k == read.len() - 1 || !solid(offset + 1);
-            let edge = &read[offset..offset + options.k + 1];
-            let reverse = reverse_complement(edge);
-            add_read_rows(edge, false, left, right, &mut callback);
-            if edge != reverse {
-                add_read_rows(&reverse, true, left, right, &mut callback);
-            }
+        let solid = |position: usize| for_sure_solid || reads.solid.get(full_offset + position);
+        let left = offset == 0 || !solid(offset - 1);
+        let right = offset + options.k == read_len - 1 || !solid(offset + 1);
+        let edge = (0..=options.k)
+            .map(|index| reads.base(read_id, offset + index))
+            .collect::<Vec<_>>();
+        let reverse = reverse_complement(&edge);
+        add_read_rows(&edge, false, left, right, &mut callback);
+        if edge != reverse {
+            add_read_rows(&reverse, true, left, right, &mut callback);
         }
     }
 }
@@ -201,27 +371,48 @@ fn create_mercy_files(prefix: &Path, count: usize) -> Result<(), String> {
 
 fn collect_solid_edges(
     options: &Read2SdbgOptions,
-    reads: &[Vec<u8>],
-    full_offsets: &[usize],
-    num_mercy_files: usize,
-    is_solid: &mut [bool],
-) -> Result<(usize, usize), String> {
+    reads: &mut PackedReads,
+    pool: &ThreadPool,
+    activity: &ParallelActivity,
+    resident_input_bytes: usize,
+) -> Result<(usize, usize, usize), String> {
     let mut bucket_sizes = [0_usize; NUM_BUCKETS];
-    for_each_stage1_row(options, reads, |s, _| {
-        bucket_sizes[bucket_for(&s)] += 1;
-    });
-    let memory_for_data = reads.iter().map(Vec::len).sum::<usize>()
-        + is_solid.len() / 8
-        + full_offsets.len() * size_of::<usize>();
+    for chunk_start in (0..reads.len()).step_by(READ_CHUNK) {
+        let end = (chunk_start + READ_CHUNK).min(reads.len());
+        let partials = pool.install(|| {
+            (chunk_start..end)
+                .into_par_iter()
+                .map(|read_id| {
+                    let _active = activity.enter();
+                    let mut local = BTreeMap::<usize, usize>::new();
+                    for_each_stage1_row_at(options, reads, read_id, |s, _| {
+                        *local.entry(bucket_for(&s)).or_default() += 1;
+                    });
+                    local
+                })
+                .collect::<Vec<_>>()
+        });
+        for local in partials {
+            for (bucket, count) in local {
+                bucket_sizes[bucket] += count;
+            }
+        }
+    }
+    let row_bytes = estimated_row_bytes::<ReadRow>(options.k);
+    let memory_for_data = resident_input_bytes + sorting_overhead(options.n_threads);
     let batches = bounded_bucket_batches(
         &bucket_sizes,
         options.host_mem,
         options.mem_flag,
         options.n_threads,
-        size_of::<ReadRow>() + options.k + 64,
+        2 * row_bytes,
         memory_for_data,
     );
     let memory_passes = batches.len();
+    let estimated_peak = resident_input_bytes
+        + sorting_overhead(options.n_threads)
+        + 2 * largest_batch(&batches, &bucket_sizes) * row_bytes;
+    let num_mercy_files = mercy_file_count(reads.len());
     let mut mercy_files = Vec::with_capacity(num_mercy_files);
     for file_id in 0..num_mercy_files {
         let file = File::create(suffixed_path(
@@ -235,18 +426,34 @@ fn collect_solid_edges(
     let mut solid_edges = 0;
 
     for batch in batches {
-        let selected = batch.iter().copied().collect::<BTreeSet<_>>();
+        let selected = selection_table(&batch);
         let rank = batch
             .iter()
             .enumerate()
             .map(|(index, bucket)| (*bucket, index))
             .collect::<BTreeMap<_, _>>();
         let mut groups = BTreeMap::<Vec<u8>, Vec<ReadRow>>::new();
-        for_each_stage1_row(options, reads, |s, row| {
-            if selected.contains(&bucket_for(&s)) {
-                groups.entry(s).or_default().push(row);
+        for chunk_start in (0..reads.len()).step_by(READ_CHUNK) {
+            let end = (chunk_start + READ_CHUNK).min(reads.len());
+            let partials = pool.install(|| {
+                (chunk_start..end)
+                    .into_par_iter()
+                    .map(|read_id| {
+                        let _active = activity.enter();
+                        let mut local = BTreeMap::<Vec<u8>, Vec<ReadRow>>::new();
+                        for_each_stage1_row_at(options, reads, read_id, |s, row| {
+                            if selected[bucket_for(&s)] {
+                                local.entry(s).or_default().push(row);
+                            }
+                        });
+                        local
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for local in partials {
+                merge_groups(&mut groups, local);
             }
-        });
+        }
         let mut ranked = groups.into_iter().collect::<Vec<_>>();
         ranked.sort_unstable_by(|a, b| {
             rank[&bucket_for(&a.0)]
@@ -304,13 +511,13 @@ fn collect_solid_edges(
                     solid_edges += 1;
                 }
                 for row in &rows[start..end] {
-                    let full_offset = full_offsets[row.read_id];
+                    let full_offset = reads.full_offset(row.read_id);
                     let left_offset = full_offset as i64 + row.offset as i64
                         - if row.strand == 0 { 1 } else { 0 };
                     let right_offset = full_offset as i64 + row.offset as i64
                         - if row.strand == 0 { 0 } else { 1 };
                     if is_solid_edge {
-                        is_solid[full_offset + row.offset - 1] = true;
+                        reads.solid.set(full_offset + row.offset - 1);
                         if has_in & (1 << head) == 0 {
                             write_mercy_candidate(
                                 &mut mercy_files[row.read_id & (num_mercy_files - 1)],
@@ -388,72 +595,76 @@ fn collect_solid_edges(
         .map_err(|error| error.to_string())?;
     }
     counting.flush().map_err(|error| error.to_string())?;
-    Ok((solid_edges, memory_passes))
+    Ok((solid_edges, memory_passes, estimated_peak))
 }
 
-fn for_each_stage1_row(
+fn for_each_stage1_row_at(
     options: &Read2SdbgOptions,
-    reads: &[Vec<u8>],
+    reads: &PackedReads,
+    read_id: usize,
     mut callback: impl FnMut(Vec<u8>, ReadRow),
 ) {
-    for (read_id, read) in reads.iter().enumerate() {
-        if read.len() < options.k + 1 {
+    let read_len = reads.read_len(read_id);
+    if read_len < options.k + 1 {
+        return;
+    }
+    let last = read_len - options.k + 1;
+    for offset in 0..=last {
+        let forward = (0..options.k - 1)
+            .map(|index| reads.base(read_id, offset + index))
+            .collect::<Vec<_>>();
+        let reverse = reverse_complement(&forward);
+        if offset == 0 || offset == last {
+            callback(forward, make_read_row(reads, read_id, offset, 0, options.k));
+            callback(reverse, make_read_row(reads, read_id, offset, 1, options.k));
             continue;
         }
-        let last = read.len() - options.k + 1;
-        for offset in 0..=last {
-            let forward = &read[offset..offset + options.k - 1];
-            let reverse = reverse_complement(forward);
-            if offset == 0 || offset == last {
-                callback(
-                    forward.to_vec(),
-                    make_read_row(read, read_id, offset, 0, options.k),
-                );
-                callback(reverse, make_read_row(read, read_id, offset, 1, options.k));
-                continue;
+        match forward.cmp(&reverse) {
+            std::cmp::Ordering::Less => {
+                callback(forward, make_read_row(reads, read_id, offset, 0, options.k))
             }
-            match forward.cmp(&reverse.as_slice()) {
-                std::cmp::Ordering::Less => callback(
-                    forward.to_vec(),
-                    make_read_row(read, read_id, offset, 0, options.k),
-                ),
-                std::cmp::Ordering::Greater => {
-                    callback(reverse, make_read_row(read, read_id, offset, 1, options.k))
-                }
-                std::cmp::Ordering::Equal => {
-                    let previous = read[offset - 1];
-                    let next = read[offset + options.k - 1];
-                    let strand = u8::from(previous > 3 - next);
-                    let key = if strand == 0 {
-                        forward.to_vec()
-                    } else {
-                        reverse
-                    };
-                    callback(key, make_read_row(read, read_id, offset, strand, options.k));
-                }
+            std::cmp::Ordering::Greater => {
+                callback(reverse, make_read_row(reads, read_id, offset, 1, options.k))
+            }
+            std::cmp::Ordering::Equal => {
+                let previous = reads.base(read_id, offset - 1);
+                let next = reads.base(read_id, offset + options.k - 1);
+                let strand = u8::from(previous > 3 - next);
+                let key = if strand == 0 { forward } else { reverse };
+                callback(
+                    key,
+                    make_read_row(reads, read_id, offset, strand, options.k),
+                );
             }
         }
     }
 }
 
-fn make_read_row(read: &[u8], read_id: usize, offset: usize, strand: u8, k: usize) -> ReadRow {
+fn make_read_row(
+    reads: &PackedReads,
+    read_id: usize,
+    offset: usize,
+    strand: u8,
+    k: usize,
+) -> ReadRow {
     let head = if offset > 0 {
-        read[offset - 1]
+        reads.base(read_id, offset - 1)
     } else {
         SENTINEL
     };
     let previous = if offset > 1 {
-        read[offset - 2]
+        reads.base(read_id, offset - 2)
     } else {
         SENTINEL
     };
-    let tail = if offset + k - 1 < read.len() {
-        read[offset + k - 1]
+    let read_len = reads.read_len(read_id);
+    let tail = if offset + k - 1 < read_len {
+        reads.base(read_id, offset + k - 1)
     } else {
         SENTINEL
     };
-    let next = if offset + k < read.len() {
-        read[offset + k]
+    let next = if offset + k < read_len {
+        reads.base(read_id, offset + k)
     } else {
         SENTINEL
     };
@@ -491,13 +702,8 @@ fn write_mercy_candidate(output: &mut dyn Write, full_offset: i64, kind: u8) -> 
         .map_err(|error| error.to_string())
 }
 
-fn add_mercy_edges(
-    options: &Read2SdbgOptions,
-    reads: &[Vec<u8>],
-    full_offsets: &[usize],
-    num_mercy_files: usize,
-    is_solid: &mut [bool],
-) -> Result<usize, String> {
+fn add_mercy_edges(options: &Read2SdbgOptions, reads: &mut PackedReads) -> Result<usize, String> {
+    let num_mercy_files = mercy_file_count(reads.len());
     let mut num_mercy = 0;
     for file_id in 0..num_mercy_files {
         let path = suffixed_path(&options.output_prefix, &format!(".mercy_cand.{file_id}"));
@@ -516,23 +722,22 @@ fn add_mercy_edges(
         let mut index = 0;
         while index < candidates.len() {
             let absolute = (candidates[index] >> 2) as usize;
-            let read_id = full_offsets.partition_point(|offset| *offset <= absolute) - 1;
-            let read = &reads[read_id];
+            let read_id = reads.read_id_at(absolute);
+            let read_len = reads.read_len(read_id);
+            let full_offset = reads.full_offset(read_id);
             let mut end = index + 1;
             while end < candidates.len()
-                && full_offsets.partition_point(|offset| *offset <= (candidates[end] >> 2) as usize)
-                    - 1
-                    == read_id
+                && reads.read_id_at((candidates[end] >> 2) as usize) == read_id
             {
                 end += 1;
             }
-            let mut no_in = vec![false; read.len()];
-            let mut no_out = vec![false; read.len()];
-            let mut has_solid_kmer = vec![false; read.len()];
-            let mut first_zero_out = read.len() + 1;
+            let mut no_in = vec![false; read_len];
+            let mut no_out = vec![false; read_len];
+            let mut has_solid_kmer = vec![false; read_len];
+            let mut first_zero_out = read_len + 1;
             let mut last_zero_in = None;
             for &candidate in &candidates[index..end] {
-                let offset = (candidate >> 2) as usize - full_offsets[read_id];
+                let offset = (candidate >> 2) as usize - full_offset;
                 match candidate & 3 {
                     2 => {
                         no_out[offset] = true;
@@ -551,18 +756,18 @@ fn add_mercy_edges(
             if last_zero_in.is_none_or(|value| value < first_zero_out) {
                 continue;
             }
-            for position in 0..read.len().saturating_sub(options.k) {
-                if is_solid[full_offsets[read_id] + position] {
+            for position in 0..read_len.saturating_sub(options.k) {
+                if reads.solid.get(full_offset + position) {
                     has_solid_kmer[position] = true;
                     has_solid_kmer[position + 1] = true;
                 }
             }
             let mut last_no_out = None;
-            for position in 0..=read.len() - options.k {
+            for position in 0..=read_len - options.k {
                 if no_in[position] {
                     if let Some(start) = last_no_out {
                         for value in start..position {
-                            is_solid[full_offsets[read_id] + value] = true;
+                            reads.solid.set(full_offset + value);
                         }
                         num_mercy += position - start;
                     }
