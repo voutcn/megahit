@@ -1,8 +1,10 @@
 pub mod contig_output;
+pub mod idba;
 pub mod io;
 pub mod iterate;
 pub mod kmer;
 pub mod kmer_counter;
+pub mod localasm;
 pub mod pruning;
 pub mod read_lib;
 pub mod read_to_sdbg;

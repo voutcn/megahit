@@ -1,6 +1,7 @@
 use megahit::io::{Input, finish_input};
 use megahit::iterate::{IterateOptions, run as run_iterate};
 use megahit::kmer_counter::{KmerCounterOptions, count as count_kmers};
+use megahit::localasm::{LocalAsmOption, RunLocalAssembly};
 use megahit::pruning::{AssembleOptions, run as run_assembly};
 use megahit::read_lib::SequenceLibCollection;
 use megahit::read_to_sdbg::{Read2SdbgOptions, run as run_read2sdbg};
@@ -45,6 +46,7 @@ fn run() -> Result<(), String> {
         "seq2sdbg" => seq2sdbg(args)?,
         "iterate" => iterate(args)?,
         "assemble" => assemble(args)?,
+        "local" => local(args)?,
         "filterbylen" => filterbylen(args)?,
         "contig2fastg" => contig2fastg(args)?,
         _ => {
@@ -67,6 +69,7 @@ fn show_help() {
          \x20      seq2sdbg       build an SdBG from edges and contigs\n\
          \x20      iterate        extract edges for the next k\n\
          \x20      assemble       assemble contigs from SdBG\n\
+         \x20      local          local assembly\n\
          \x20      filterbylen    filter contigs by length\n\
          \x20      checkcpu       check whether the run-time CPU supports POPCNT and BMI2\n\
          \x20      checkpopcnt    check whether the run-time CPU supports POPCNT\n\
@@ -505,6 +508,101 @@ fn assemble(args: &[String]) -> Result<(), String> {
         }
     }
     run_assembly(&options)
+}
+
+fn local(args: &[String]) -> Result<(), String> {
+    let mut options = LocalAsmOption::default();
+    let mut index = 0;
+    while index < args.len() {
+        let (name, inline_value) = match args[index].split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (args[index].as_str(), None),
+        };
+        index += 1;
+        if !matches!(
+            name,
+            "-c" | "--contig_file"
+                | "-l"
+                | "--lib_file_prefix"
+                | "--kmin"
+                | "--kmax"
+                | "--step"
+                | "--seed_kmer"
+                | "--min_contig_len"
+                | "--min_mapping_len"
+                | "--sparsity"
+                | "--similarity"
+                | "-t"
+                | "--num_threads"
+                | "-o"
+                | "--output_file"
+        ) {
+            return Err(format!("local: unknown option {name}"));
+        }
+        let value = sorting_option_value("local", args, &mut index, inline_value, name)?;
+        match name {
+            "-c" | "--contig_file" => options.contig_file = PathBuf::from(value),
+            "-l" | "--lib_file_prefix" => options.lib_file_prefix = PathBuf::from(value),
+            "--kmin" => {
+                options.kmin = value
+                    .parse()
+                    .map_err(|_| "local: invalid minimum IDBA k-mer size".to_string())?;
+            }
+            "--kmax" => {
+                options.kmax = value
+                    .parse()
+                    .map_err(|_| "local: invalid maximum IDBA k-mer size".to_string())?;
+            }
+            "--step" => {
+                options.step = value
+                    .parse()
+                    .map_err(|_| "local: invalid IDBA k-mer step".to_string())?;
+            }
+            "--seed_kmer" => {
+                options.seed_kmer = value
+                    .parse()
+                    .map_err(|_| "local: invalid seed k-mer size".to_string())?;
+            }
+            "--min_contig_len" => {
+                options.min_contig_len = value
+                    .parse()
+                    .map_err(|_| "local: invalid minimum contig length".to_string())?;
+            }
+            "--min_mapping_len" => {
+                options.min_mapping_len = value
+                    .parse()
+                    .map_err(|_| "local: invalid minimum mapping length".to_string())?;
+            }
+            "--sparsity" => {
+                options.sparsity = value
+                    .parse()
+                    .map_err(|_| "local: invalid mapping sparsity".to_string())?;
+            }
+            "--similarity" => {
+                options.similarity = value
+                    .parse()
+                    .map_err(|_| "local: invalid mapping similarity".to_string())?;
+            }
+            "-t" | "--num_threads" => {
+                options.num_threads = value
+                    .parse()
+                    .map_err(|_| "local: invalid thread count".to_string())?;
+            }
+            "-o" | "--output_file" => options.output_file = PathBuf::from(value),
+            _ => unreachable!(),
+        }
+    }
+    if options.contig_file.as_os_str().is_empty() {
+        return Err("local: no contig file!".to_string());
+    }
+    if options.lib_file_prefix.as_os_str().is_empty() {
+        return Err("local: no read file!".to_string());
+    }
+    if options.output_file.as_os_str().is_empty() {
+        return Err("local: no output file!".to_string());
+    }
+    RunLocalAssembly(&options)?;
+    Ok(())
 }
 
 fn sorting_option_value<'a>(
