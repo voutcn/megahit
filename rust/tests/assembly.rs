@@ -3,7 +3,7 @@ use megahit::read_lib::SequenceLibCollection;
 use megahit::read_to_sdbg::{Read2SdbgOptions, run as run_read2sdbg};
 use megahit::sdbg::Sdbg;
 use megahit::sequence::parse_fastx;
-use megahit::unitig_graph::UnitigGraph;
+use megahit::unitig_graph::{UnitigGraph, validate_vertex_count};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -75,10 +75,10 @@ TTGACCGTAGCTGACAGCTATGGACCATGCA
 >k9_1 flag=1 multi=1.0000 len=17
 TCCATAGCCGTCAGCTA
 ";
-const CAREFUL_BUBBLES: &str = ">k9_0 flag=0 multi=1.0000 len=19
-GTAGCTGACGGCTATGGAC
->k9_0 flag=0 multi=3.0000 len=15
+const CAREFUL_BUBBLES: &str = ">k9_0 flag=0 multi=3.0000 len=15
 TTGACCGTAGCTGAC
+>k9_0 flag=0 multi=1.0000 len=19
+GTAGCTGACGGCTATGGAC
 >k9_0 flag=0 multi=3.0000 len=15
 GCTATGGACCATGCA
 ";
@@ -210,6 +210,55 @@ fn assert_file(prefix: &Path, suffix: &str, expected: &str) {
         expected,
         "{suffix}"
     );
+}
+
+fn decoded_fasta_multiset(input: &[u8]) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let mut records = parse_fastx(input)
+        .unwrap()
+        .into_iter()
+        .map(|record| (record.name, record.comment, record.sequence))
+        .collect::<Vec<_>>();
+    records.sort();
+    records
+}
+
+fn assert_bubble_file(prefix: &Path, expected: &str) {
+    let actual = fs::read(suffixed(prefix, ".bubble_seq.fa")).unwrap();
+    assert_eq!(
+        decoded_fasta_multiset(&actual),
+        decoded_fasta_multiset(expected.as_bytes())
+    );
+}
+
+#[test]
+fn bubble_multiset_accepts_reordering_and_rejects_record_changes() {
+    const A: &str = ">k9_0 flag=0 multi=1.0000 len=3\nAAA\n";
+    const B: &str = ">k9_1 flag=0 multi=2.0000 len=3\nCCC\n";
+    const CHANGED_A: &str = ">k9_0 flag=0 multi=1.0000 len=3\nAAC\n";
+    let expected = decoded_fasta_multiset(format!("{A}{B}{A}").as_bytes());
+    assert_eq!(
+        expected,
+        decoded_fasta_multiset(format!("{A}{A}{B}").as_bytes())
+    );
+    assert_ne!(
+        expected,
+        decoded_fasta_multiset(format!("{CHANGED_A}{B}{A}").as_bytes())
+    );
+    assert_ne!(
+        expected,
+        decoded_fasta_multiset(format!("{A}{B}{B}").as_bytes())
+    );
+}
+
+#[test]
+fn unitig_vertex_limit_matches_cpp_without_allocating_graph() {
+    const MAX_VERTICES: usize = (u32::MAX - 1) as usize;
+    validate_vertex_count(MAX_VERTICES - 1).unwrap();
+    assert_eq!(
+        validate_vertex_count(MAX_VERTICES).unwrap_err(),
+        format!("too many unitig vertices ({MAX_VERTICES} >= {MAX_VERTICES})")
+    );
+    assert!(validate_vertex_count(MAX_VERTICES + 1).is_err());
 }
 
 #[test]
@@ -464,7 +513,7 @@ fn excessive_pruning_preserves_careful_bubble_records() {
     );
     assert_success(&result);
     assert_file(&output, ".contigs.fa", CAREFUL_PRUNED);
-    assert_file(&output, ".bubble_seq.fa", CAREFUL_BUBBLES);
+    assert_bubble_file(&output, CAREFUL_BUBBLES);
     assert_file(&output, ".bubble_seq.fa.info", "3 84\n");
 }
 

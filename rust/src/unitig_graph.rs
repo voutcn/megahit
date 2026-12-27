@@ -4,6 +4,17 @@ use std::collections::BTreeMap;
 const DELETED: u8 = 0x1;
 const VISITED: u8 = 0x2;
 
+pub fn validate_vertex_count(vertex_count: usize) -> Result<(), String> {
+    if vertex_count >= (u32::MAX - 1) as usize {
+        return Err(format!(
+            "too many unitig vertices ({} >= {})",
+            vertex_count,
+            (u32::MAX - 1) as usize
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VertexAdapter {
     id: usize,
@@ -200,13 +211,7 @@ impl UnitigGraph {
             }
         }
 
-        if vertices.len() >= u32::MAX as usize {
-            return Err(format!(
-                "too many unitig vertices ({} >= {})",
-                vertices.len(),
-                u32::MAX as usize - 1
-            ));
-        }
+        validate_vertex_count(vertices.len())?;
         sdbg.free_multiplicity();
         let mut graph = Self {
             sdbg,
