@@ -67,6 +67,7 @@ class Kmer {
   ~Kmer() = default;
 
   const word_type *data() const { return data_; }
+  word_type *mutable_data() { return data_; }
 
   Kmer &operator=(const Kmer &kmer) {
     std::memcpy(data_, kmer.data_, sizeof(data_));
