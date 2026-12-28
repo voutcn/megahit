@@ -191,6 +191,7 @@ struct Runner : public BaseRunner {
     ContigFlankIndex<KmerType> index(opt.kmer_k, opt.step);
     ReadContigsAndBuildIndex(opt, opt.contig_file, &index);
     ReadContigsAndBuildIndex(opt, opt.bubble_file, &index);
+    index.BuildBloomFilter();
     ReadReadsAndProcess(opt, index);
   }
   uint32_t max_k() const override { return KmerType::max_size(); }
