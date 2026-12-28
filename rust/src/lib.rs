@@ -1,11 +1,16 @@
 pub mod contig_output;
+pub mod differential_sort;
+pub mod driver;
+pub mod flat_hash;
 pub mod idba;
 pub mod io;
 pub mod iterate;
 pub mod kmer;
 pub mod kmer_counter;
+pub mod kmsort;
 pub mod localasm;
 pub mod pruning;
+pub mod rank_select;
 pub mod read_lib;
 pub mod read_to_sdbg;
 pub mod sdbg;

@@ -366,6 +366,54 @@ fn multiple_libraries_accumulate_metadata_ranges() {
 }
 
 #[test]
+fn sequence_metadata_matches_existing_accessors() {
+    let mut package = SequencePackage::new();
+    for sequence in [
+        &b"A"[..],
+        &b"ACGTACGTACGTACGTA"[..],
+        &b"TTGCA"[..],
+        &b"CCCCCCCCCCCCCCCC"[..],
+        &b"GGTTTTTTCAATCATCGCCACCAGGTGG"[..],
+    ] {
+        package.append_string_sequence(sequence);
+    }
+    package.build_index();
+    for id in 0..package.seq_count() {
+        let (start, length, words, offset) = package.sequence_metadata(id);
+        let (expected_words, expected_offset) = package.sequence_words(id);
+        assert_eq!(start, package.sequence_start(id));
+        assert_eq!(length, package.sequence_length(id));
+        assert_eq!(words, expected_words);
+        assert_eq!(offset, expected_offset);
+    }
+}
+
+#[test]
+fn fetch_sequence_matches_base_oracle_at_all_alignments() {
+    let mut package = SequencePackage::new();
+    for len in 1..=96_usize {
+        let sequence = (0..len)
+            .map(|index| b"ACGT"[(index * 5 + len) % 4])
+            .collect::<Vec<_>>();
+        package.append_string_sequence(&sequence);
+    }
+    package.build_index();
+    for sequence_id in 0..package.seq_count() {
+        let length = package.sequence_length(sequence_id);
+        let mut expected = vec![0_u32; length.div_ceil(16)];
+        for index in 0..length {
+            expected[index / 16] |=
+                u32::from(package.packed_base_at(sequence_id, index)) << (2 * (15 - index % 16));
+        }
+        assert_eq!(
+            package.fetch_sequence(sequence_id),
+            expected,
+            "sequence={sequence_id} len={length}"
+        );
+    }
+}
+
+#[test]
 fn invalid_odd_and_truncated_libraries_return_errors() {
     let temp = TempDir::new();
     let odd = temp.path("odd.fa");

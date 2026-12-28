@@ -235,6 +235,35 @@ fn kmer_from_packed_cleans_tails_and_handles_unaligned_sources() {
 }
 
 #[test]
+fn kmer_from_packed_u32_matches_decoded_keys_at_every_length() {
+    fn check<const WORDS: usize>() {
+        let max_len = WORDS * 32;
+        let sequence = (0..max_len + 7)
+            .map(|index| ((index * 5 + index / 3 + 1) % 4) as u8)
+            .collect::<Vec<_>>();
+        let mut packed = vec![0_u32; sequence.len().div_ceil(16)];
+        for (index, base) in sequence.iter().enumerate() {
+            packed[index / 16] |= u32::from(*base) << (2 * (15 - index % 16));
+        }
+        for len in 1..=max_len {
+            assert_eq!(
+                Kmer::<WORDS>::from_packed_u32(&packed, 7, len),
+                Kmer::<WORDS>::from_ascii(&sequence[7..7 + len]),
+                "words={WORDS} len={len}"
+            );
+        }
+    }
+    check::<1>();
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+    check::<6>();
+    check::<7>();
+    check::<8>();
+}
+
+#[test]
 fn kmer_reverse_complements_match_literal_words_and_sequences() {
     for case in CASES {
         let mut kmer = load_kmer(case);

@@ -1,5 +1,5 @@
+use crate::flat_hash::{FlatXxhMap, Xxh3Key, xxh3_words};
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 const NUM_WORDS: usize = 9;
 const NUM_BUCKETS: usize = 1 << 12;
@@ -7,7 +7,7 @@ const LOCK_FLAG: u16 = 0x2000;
 const LOCK_MASK: u16 = 0x1fff;
 const DEAD_FLAG: u16 = 0x8000;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 struct IdbaKmer {
     data: [u64; NUM_WORDS],
 }
@@ -60,6 +60,20 @@ impl IdbaKmer {
         self.resize(k);
     }
 
+    fn shift_preappend(&mut self, base: u8) {
+        let k = self.size();
+        let used = (k + 31) >> 5;
+        self.resize(0);
+        for index in (1..used).rev() {
+            self.data[index] = (self.data[index] << 2) | (self.data[index - 1] >> 62);
+        }
+        self.data[0] = (self.data[0] << 2) | u64::from(base & 3);
+        if k & 31 != 0 {
+            self.data[used - 1] &= (1_u64 << ((k & 31) << 1)) - 1;
+        }
+        self.resize(k);
+    }
+
     fn reverse_complement(&mut self) {
         let k = self.size();
         let used = (k + 31) >> 5;
@@ -98,11 +112,13 @@ impl IdbaKmer {
     }
 
     fn hash(&self) -> u64 {
-        let mut bytes = [0_u8; NUM_WORDS * 8];
-        for (index, word) in self.data.iter().enumerate() {
-            bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
-        }
-        xxh3_72(&bytes)
+        xxh3_words(&self.data)
+    }
+}
+
+impl Xxh3Key for IdbaKmer {
+    fn xxh3_hash(&self) -> u64 {
+        self.hash()
     }
 }
 
@@ -127,51 +143,6 @@ impl PartialOrd for IdbaKmer {
 fn reverse_complement_word(word: u64) -> u64 {
     let swapped = ((word & 0x5555_5555_5555_5555) << 1) | ((word & 0xaaaa_aaaa_aaaa_aaaa) >> 1);
     !swapped.reverse_bits()
-}
-
-const PRIME64_1: u64 = 0x9e37_79b1_85eb_ca87;
-const PRIME64_3: u64 = 0x1656_67b1_9e37_79f9;
-const SECRET: [u32; 44] = [
-    0xb8fe6c39, 0x23a44bbe, 0x7c01812c, 0xf721ad1c, 0xded46de9, 0x839097db, 0x7240a4a4, 0xb7b3671f,
-    0xcb79e64e, 0xccc0e578, 0x825ad07d, 0xccff7221, 0xb8084674, 0xf743248e, 0xe03590e6, 0x813a264c,
-    0x3c2852bb, 0x91c300cb, 0x88d0658b, 0x1b532ea3, 0x71644897, 0xa20df94e, 0x3819ef46, 0xa9deacd8,
-    0xa8fa763f, 0xe39c343f, 0xf9dcbbc7, 0xc70b4f1d, 0x8a51e04b, 0xcdb45931, 0xc89f7ec9, 0xd9787364,
-    0xeac5ac83, 0x34d3ebc3, 0xc581a0ff, 0xfa1363eb, 0x170ddd51, 0xb7f0da49, 0xd3165526, 0x29d4689e,
-    0x2b16be58, 0x7d47a1fc, 0x8ff8b8d1, 0x7ad031ce,
-];
-
-fn secret_word(offset: usize) -> u64 {
-    let index = offset / 4;
-    u64::from(SECRET[index]) | (u64::from(SECRET[index + 1]) << 32)
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
-}
-
-fn mul_fold(left: u64, right: u64) -> u64 {
-    let product = u128::from(left) * u128::from(right);
-    product as u64 ^ (product >> 64) as u64
-}
-
-fn mix16(bytes: &[u8], data_offset: usize, secret_offset: usize) -> u64 {
-    mul_fold(
-        read_u64(bytes, data_offset) ^ secret_word(secret_offset),
-        read_u64(bytes, data_offset + 8) ^ secret_word(secret_offset + 8),
-    )
-}
-
-fn xxh3_72(bytes: &[u8; NUM_WORDS * 8]) -> u64 {
-    let mut acc = 72_u64.wrapping_mul(PRIME64_1);
-    acc = acc.wrapping_add(mix16(bytes, 32, 64));
-    acc = acc.wrapping_add(mix16(bytes, 24, 80));
-    acc = acc.wrapping_add(mix16(bytes, 16, 32));
-    acc = acc.wrapping_add(mix16(bytes, 40, 48));
-    acc = acc.wrapping_add(mix16(bytes, 0, 0));
-    acc = acc.wrapping_add(mix16(bytes, 56, 16));
-    acc ^= acc >> 37;
-    acc = acc.wrapping_mul(PRIME64_3);
-    acc ^ (acc >> 32)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -292,14 +263,16 @@ impl HashGraph {
             return;
         }
         let mut kmer = IdbaKmer::new(self.k);
+        let mut reverse = kmer;
         let mut valid_len = 0_usize;
         for (index, base) in sequence.iter().copied().enumerate() {
             kmer.shift_append(base);
+            reverse.shift_preappend(3 - (base & 3));
             valid_len = if base < 4 { valid_len + 1 } else { 0 };
             if valid_len < self.k {
                 continue;
             }
-            let key = kmer.unique_format();
+            let key = if kmer <= reverse { kmer } else { reverse };
             let id = self.table.find_or_insert(key);
             let reverse = kmer != key;
             let vertex = &mut self.table.vertices[id];
@@ -654,7 +627,7 @@ impl ContigPath {
 struct ContigGraph {
     vertices: Vec<ContigVertex>,
     k: usize,
-    begin_map: HashMap<IdbaKmer, usize>,
+    begin_map: FlatXxhMap<IdbaKmer, usize>,
 }
 
 impl ContigGraph {
@@ -662,7 +635,7 @@ impl ContigGraph {
         Self {
             vertices: Vec::new(),
             k: 0,
-            begin_map: HashMap::new(),
+            begin_map: FlatXxhMap::new(),
         }
     }
 
@@ -1141,6 +1114,16 @@ pub fn launch_idba(
         .map(|read| encode_sequence(read))
         .collect::<Vec<_>>();
     let contig_end = encode_sequence(contig_end);
+    launch_idba_encoded(&reads, &contig_end, mink, maxk, step)
+}
+
+pub(crate) fn launch_idba_encoded(
+    reads: &[Vec<u8>],
+    contig_end: &[u8],
+    mink: u32,
+    maxk: u32,
+    step: u32,
+) -> Vec<Contig> {
     let local_range = contig_end.len();
     let max_read_len = reads.iter().map(Vec::len).max().unwrap_or(0) as u32;
     let mut hash_graph = HashGraph::new();
@@ -1150,7 +1133,7 @@ pub fn launch_idba(
     while k <= maxk.min(max_read_len) {
         hash_graph.clear();
         hash_graph.k = k as usize;
-        for read in &reads {
+        for read in reads {
             if read.len() >= k as usize {
                 hash_graph.insert_kmers(read, true);
             }
@@ -1207,4 +1190,27 @@ fn decode_sequence(sequence: &[u8]) -> Vec<u8> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_reverse_complement_matches_full_reversal_at_k_boundaries() {
+        for k in [1_usize, 2, 31, 32, 33, 64, 65, 127, 128, 129, 255] {
+            let mut forward = IdbaKmer::new(k);
+            let mut reverse = IdbaKmer::new(k);
+            for index in 0..k + 17 {
+                let base = ((index * 3 + 1) & 3) as u8;
+                forward.shift_append(base);
+                reverse.shift_preappend(3 - base);
+                if index + 1 >= k {
+                    let mut expected = forward;
+                    expected.reverse_complement();
+                    assert_eq!(reverse, expected, "k={k}, index={index}");
+                }
+            }
+        }
+    }
 }

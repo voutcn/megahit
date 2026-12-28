@@ -1,4 +1,6 @@
+use megahit::Kmer;
 use megahit::iterate::{IterateOptions, run as run_iteration};
+use megahit::kmsort::kmsort;
 use megahit::read_lib::SequenceLibCollection;
 use megahit::read_to_sdbg::{Read2SdbgOptions, count_read_buckets, run as run_read};
 use megahit::sdbg::MAX_MULTIPLICITY;
@@ -626,10 +628,28 @@ fn decoded_iterative_edges(prefix: &Path) -> Vec<Vec<u8>> {
 #[test]
 fn rayon_workers_preserve_multirecord_semantics() {
     let temp = TempDir::new();
+    let concurrency_library = temp.path("concurrency-library");
+    build_library(
+        &concurrency_library,
+        &vec![b"AACCGGTTACGTAACCGGTT".to_vec(); 64],
+    );
+    let concurrency_stats = run_read(&Read2SdbgOptions {
+        k: 9,
+        solid_threshold: 2,
+        host_mem: 1_000_000_000.0,
+        n_threads: 4,
+        read_lib_file: concurrency_library,
+        output_prefix: temp.path("concurrency-output"),
+        mem_flag: 1,
+        need_mercy: false,
+    })
+    .unwrap();
+    assert!(concurrency_stats.parallel_workers > 1);
+
     let library = temp.path("graph-library");
     build_library(&library, &vec![b"AACCGGTTACGTAACCGGTT".to_vec(); 2]);
     let read_output = temp.path("read-parallel");
-    let read_stats = run_read(&Read2SdbgOptions {
+    let _read_stats = run_read(&Read2SdbgOptions {
         k: 9,
         solid_threshold: 2,
         host_mem: 1_000_000_000.0,
@@ -640,7 +660,6 @@ fn rayon_workers_preserve_multirecord_semantics() {
         need_mercy: false,
     })
     .unwrap();
-    assert!(read_stats.parallel_workers > 1);
     let read_single = temp.path("read-single");
     run_read(&Read2SdbgOptions {
         k: 9,
@@ -657,10 +676,26 @@ fn rayon_workers_preserve_multirecord_semantics() {
     assert_eq!(decoded_sdbg(&read_output), decoded_sdbg(&read_single));
 
     let contigs = temp.path("contigs.fa");
-    write_contigs(
-        &contigs,
-        &[("plain", "AACCGGTTACGTAACCGGTT", "flag=0 multi=2.0")],
-    );
+    let owned = (0..64)
+        .map(|position| {
+            (
+                format!("contig-{position}"),
+                loop_300()[position..position + 32].to_vec(),
+                "flag=0 multi=2.0".to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let records = owned
+        .iter()
+        .map(|(name, sequence, comment)| {
+            (
+                name.as_str(),
+                std::str::from_utf8(sequence).unwrap(),
+                comment.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    write_contigs(&contigs, &records);
     let bubbles = temp.path("bubbles.fa");
     write_contigs(&bubbles, &[]);
     let seq_parallel = temp.path("seq-parallel");
@@ -814,7 +849,11 @@ fn measured_allocation_tracks_packed_inputs() {
     })
     .unwrap();
     let read_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
-    assert!(read_stats.resident_input_bytes <= 5_000_000);
+    assert!(
+        read_stats.resident_input_bytes <= 5_000_000,
+        "resident input {}",
+        read_stats.resident_input_bytes
+    );
     assert!(
         read_peak <= read_stats.estimated_peak_bytes + 65_536,
         "measured {read_peak}, tracked {}",
@@ -931,6 +970,9 @@ fn row_producing_allocation_respects_batch_budget() {
     PEAK_ALLOCATED.store(before, Ordering::Relaxed);
     let read_stats = run_read(&read_options).unwrap();
     let read_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert!(read_stats.sdbg.lv1_iterations > 1);
+    assert!(read_stats.sdbg.differential_offsets > 0);
+    assert_eq!(read_stats.sdbg.temp_files_remaining, 0);
     assert!(read_stats.memory_passes > 1);
     assert!(
         read_peak <= read_stats.estimated_peak_bytes + 65_536,
@@ -991,6 +1033,9 @@ fn row_producing_allocation_respects_batch_budget() {
     PEAK_ALLOCATED.store(before, Ordering::Relaxed);
     let seq_stats = run_seq(&seq_options).unwrap();
     let seq_peak = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    assert!(seq_stats.lv1_iterations > 1);
+    assert!(seq_stats.differential_offsets > 0);
+    assert_eq!(seq_stats.temp_files_remaining, 0);
     assert!(seq_stats.memory_passes > 1);
     assert!(
         seq_peak <= seq_stats.estimated_peak_bytes + 65_536,
@@ -1383,4 +1428,70 @@ fn iterate_next_k255_matches_cpp_and_rejects_overflow() {
     let result = run_iterate(&contigs, &bubbles, &library, &output, 255, 1);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("kmer_k + step"));
+}
+
+fn random_u64(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn kmsort_thresholds_and_signed_offsets_match_std() {
+    for len in [0, 1, 2, 63, 64, 65, 255, 256, 257, 1024] {
+        let mut state = 0x4d59_5df4_d0f3_3173_u64;
+        let mut values = (0..len)
+            .map(|index| {
+                if index % 4 == 0 {
+                    0x42
+                } else {
+                    random_u64(&mut state) & 0xffff_ffff
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut expected = values.clone();
+        expected.sort_unstable();
+        kmsort(&mut values);
+        assert_eq!(values, expected, "length {len}");
+    }
+
+    let mut values = vec![i64::MAX, 0, -1, i64::MIN, 1, i64::MIN, i64::MAX];
+    let mut state = 0x4d59_5df4_d0f3_3173_u64;
+    values.extend((0..1024).map(|_| random_u64(&mut state) as i64));
+    let mut expected = values.clone();
+    expected.sort_unstable();
+    kmsort(&mut values);
+    assert_eq!(values, expected);
+}
+
+#[test]
+fn kmsort_kmer_records_match_std_all_widths() {
+    macro_rules! check_width {
+        ($words:literal) => {{
+            let mut state = 0x4d59_5df4_d0f3_3173_u64;
+            let mut items = (0..1024_usize)
+                .map(|index| {
+                    let key = if index % 4 == 0 {
+                        Kmer::<$words>::from_words([0x42; $words])
+                    } else {
+                        Kmer::<$words>::from_words(std::array::from_fn(|_| random_u64(&mut state)))
+                    };
+                    (key, index % 17)
+                })
+                .collect::<Vec<_>>();
+            let mut expected = items.clone();
+            expected.sort_unstable();
+            kmsort(&mut items);
+            assert_eq!(items, expected, "Kmer words={}", $words);
+        }};
+    }
+    check_width!(1);
+    check_width!(2);
+    check_width!(3);
+    check_width!(4);
+    check_width!(5);
+    check_width!(6);
+    check_width!(7);
+    check_width!(8);
 }

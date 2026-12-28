@@ -1,13 +1,18 @@
-use crate::MAX_K;
+use crate::differential_sort::{
+    DifferentialEngine, EngineStats, OffsetFetcher, extract_offset_items, run_engine_with_consumer,
+    sort_offset_items,
+};
 use crate::io::{Input, finish_input};
+use crate::read_lib::SequencePackage;
 use crate::sdbg::{
     MAX_MULTIPLICITY, MAX_SMALL_MUL, SMALL_MUL_SENTINEL, SdbgBucketRecord, SdbgItem, SdbgMeta,
 };
 use crate::sequence::FastxReader;
+use crate::{Kmer, MAX_K};
 use rayon::ThreadPool;
 use rayon::prelude::*;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -17,7 +22,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) const NUM_BUCKETS: usize = 1 << 16;
 const BASES_PER_WORD: usize = 16;
 const SENTINEL: u8 = 4;
-const SEQUENCE_CHUNK: usize = 64;
 
 pub(crate) struct ParallelActivity {
     active: AtomicUsize,
@@ -53,6 +57,39 @@ impl Drop for ParallelActivityGuard<'_> {
     fn drop(&mut self) {
         self.activity.active.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+pub(crate) fn indexed_map<T, F>(
+    pool: Option<&ThreadPool>,
+    activity: &ParallelActivity,
+    item_count: usize,
+    operation: F,
+) -> Result<Vec<T>, String>
+where
+    T: Send,
+    F: Fn(usize) -> Result<T, String> + Sync + Send,
+{
+    let Some(pool) = pool else {
+        return (0..item_count).map(operation).collect();
+    };
+    let worker_count = pool.current_num_threads();
+    let partition_size = item_count.div_ceil(worker_count).max(1);
+    let partitions = pool.install(|| {
+        (0..worker_count)
+            .into_par_iter()
+            .map(|worker_id| {
+                let _active = activity.enter();
+                let start = (worker_id * partition_size).min(item_count);
+                let end = (start + partition_size).min(item_count);
+                (start..end).map(&operation).collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut results = Vec::with_capacity(item_count);
+    for partition in partitions {
+        results.extend(partition?);
+    }
+    Ok(results)
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +138,11 @@ pub struct SdbgBuildStats {
     pub resident_input_bytes: usize,
     pub estimated_peak_bytes: usize,
     pub auxiliary_lookup_bytes: usize,
+    pub temp_files_remaining: usize,
+    pub lv1_iterations: usize,
+    pub differential_offsets: u64,
+    pub large_differences: u64,
+    pub sort_working_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -118,11 +160,244 @@ struct SequenceRecord {
     multiplicity: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct BwtRow {
     pub a: u8,
     pub b: u8,
     pub multiplicity: u16,
+}
+
+struct PackedSequenceInput {
+    package: SequencePackage,
+    multiplicities: Vec<u16>,
+}
+
+impl PackedSequenceInput {
+    fn from_records(records: Vec<SequenceRecord>) -> Self {
+        let mut package = SequencePackage::new();
+        package.reserve_sequences(records.len());
+        package.reserve_bases(records.iter().map(|record| record.sequence.len()).sum());
+        let mut multiplicities = Vec::with_capacity(records.len());
+        for record in records {
+            let length = record.sequence.len();
+            let packed = pack_bases(&record.sequence, length.div_ceil(BASES_PER_WORD));
+            package.append_compact_sequence(&packed, length);
+            multiplicities.push(record.multiplicity);
+        }
+        package.build_index();
+        Self {
+            package,
+            multiplicities,
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.package.allocated_bytes() + self.multiplicities.capacity() * size_of::<u16>()
+    }
+
+    fn base(&self, sequence_id: usize, index: usize, strand: u8) -> u8 {
+        if strand == 0 {
+            self.package.packed_base_at(sequence_id, index)
+        } else {
+            let length = self.package.sequence_length(sequence_id);
+            3 - self.package.packed_base_at(sequence_id, length - 1 - index)
+        }
+    }
+
+    fn key_at<const WORDS: usize>(
+        &self,
+        sequence_id: usize,
+        offset: usize,
+        length: usize,
+        strand: u8,
+    ) -> Kmer<WORDS> {
+        let (words, start_offset) = self.package.sequence_words(sequence_id);
+        let packed_offset = if strand == 0 {
+            start_offset + offset
+        } else {
+            start_offset + self.package.sequence_length(sequence_id) - offset - length
+        };
+        let mut key = Kmer::from_packed_u32(words, packed_offset, length);
+        if strand != 0 {
+            key.reverse_complement(length);
+        }
+        key
+    }
+
+    fn extract_occurrence<const WORDS: usize>(
+        &self,
+        sequence_id: usize,
+        absolute: usize,
+        strand: u8,
+        k: usize,
+    ) -> (Kmer<WORDS>, BwtRow) {
+        let (read_start, length, words, start_offset) = self.package.sequence_metadata(sequence_id);
+        let offset = absolute - read_start;
+        let key_len = k - 1;
+        let packed_offset = if strand == 0 {
+            start_offset + offset
+        } else {
+            start_offset + length - offset - key_len
+        };
+        let mut key = Kmer::from_packed_u32(words, packed_offset, key_len);
+        if strand != 0 {
+            key.reverse_complement(key_len);
+        }
+        let base = |index| {
+            let source = if strand == 0 {
+                index
+            } else {
+                length - 1 - index
+            };
+            let base = compact_base(words, start_offset + source);
+            if strand == 0 { base } else { 3 - base }
+        };
+        let full = offset + k <= length;
+        let a = if full { base(offset + k - 1) } else { SENTINEL };
+        let b = if offset == 0 {
+            SENTINEL
+        } else {
+            base(offset - 1)
+        };
+        let multiplicity = if offset > 0 && full {
+            self.multiplicities[sequence_id]
+        } else {
+            0
+        };
+        (key, BwtRow { a, b, multiplicity })
+    }
+
+    fn scan_buckets<F>(&self, sequence_id: usize, k: usize, emit: &mut F) -> Result<(), String>
+    where
+        F: FnMut(usize, i64) -> Result<(), String>,
+    {
+        let (base_offset, length, words, start_offset) =
+            self.package.sequence_metadata(sequence_id);
+        if length < k + 1 {
+            return Ok(());
+        }
+        if k >= 9 {
+            let mut forward =
+                (Kmer::<1>::from_packed_u32(words, start_offset, 8).words()[0] >> 48) as usize;
+            let mut reverse_key = Kmer::<1>::from_packed_u32(words, start_offset + length - 8, 8);
+            reverse_key.reverse_complement(8);
+            let mut reverse = (reverse_key.words()[0] >> 48) as usize;
+            for offset in 0..=length - k + 1 {
+                emit(forward, ((base_offset + offset) << 1) as i64)?;
+                emit(reverse, (((base_offset + offset) << 1) | 1) as i64)?;
+                if offset + k - 1 < length {
+                    forward = ((forward << 2)
+                        | usize::from(compact_base(words, start_offset + offset + 8)))
+                        & (NUM_BUCKETS - 1);
+                    reverse = ((reverse << 2)
+                        | usize::from(3 - compact_base(words, start_offset + length - offset - 9)))
+                        & (NUM_BUCKETS - 1);
+                }
+            }
+            return Ok(());
+        }
+
+        let mut forward = self.key_at::<8>(sequence_id, 0, k - 1, 0);
+        let mut reverse = self.key_at::<8>(sequence_id, 0, k - 1, 1);
+        for offset in 0..=length - k + 1 {
+            for strand in 0..2_u8 {
+                let key = if strand == 0 { &forward } else { &reverse };
+                emit(
+                    (key.words()[0] >> 48) as usize,
+                    (((base_offset + offset) << 1) | usize::from(strand)) as i64,
+                )?;
+            }
+            if offset + k - 1 < length {
+                forward.shift_append(self.base(sequence_id, offset + k - 1, 0), k - 1);
+                reverse.shift_append(self.base(sequence_id, offset + k - 1, 1), k - 1);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct SdbgBucketOutput {
+    pub bucket: usize,
+    pub items: Vec<OutputItem>,
+}
+
+struct SequenceEngine<'a, const WORDS: usize> {
+    input: &'a PackedSequenceInput,
+    k: usize,
+    activity: &'a ParallelActivity,
+}
+
+impl<const WORDS: usize> DifferentialEngine for SequenceEngine<'_, WORDS> {
+    type Item = (Kmer<WORDS>, BwtRow);
+    type Output = SdbgBucketOutput;
+
+    fn num_sequences(&self) -> usize {
+        self.input.package.seq_count()
+    }
+
+    fn memory_for_data(&self) -> u64 {
+        self.input.resident_bytes() as u64
+    }
+
+    fn encode_diff_base(&self, sequence_id: usize) -> i64 {
+        (self.input.package.sequence_start(sequence_id) << 1) as i64
+    }
+
+    fn scan_sequence<F>(&self, sequence_id: usize, emit: &mut F) -> Result<(), String>
+    where
+        F: FnMut(usize, i64) -> Result<(), String>,
+    {
+        self.input.scan_buckets(sequence_id, self.k, emit)
+    }
+
+    fn extract_bucket(
+        &self,
+        _bucket: usize,
+        fetcher: &mut OffsetFetcher<'_>,
+    ) -> Result<Vec<Self::Item>, String> {
+        let mut items = extract_offset_items(fetcher, 65_536, |full_offset| {
+            let absolute = (full_offset >> 1) as usize;
+            let sequence_id = self.input.package.get_seq_id(absolute);
+            let strand = (full_offset & 1) as u8;
+            self.input
+                .extract_occurrence::<WORDS>(sequence_id, absolute, strand, self.k)
+        });
+        sort_offset_items(&mut items, 65_536);
+        Ok(items)
+    }
+
+    fn postprocess_bucket(
+        &self,
+        bucket: usize,
+        items: Vec<Self::Item>,
+    ) -> Result<Self::Output, String> {
+        let _active = self.activity.enter();
+        let mut output = Vec::new();
+        let mut start = 0_usize;
+        while start < items.len() {
+            let key = items[start].0;
+            let mut end = start + 1;
+            while end < items.len() && items[end].0 == key {
+                end += 1;
+            }
+            let sequence = unpack_sequence_key(key, self.k - 1);
+            let rows = items[start..end]
+                .iter()
+                .map(|item| item.1)
+                .collect::<Vec<_>>();
+            output.extend(prepare_output_items(
+                &sequence,
+                rows,
+                self.k.div_ceil(BASES_PER_WORD),
+                RowMultiplicity::Maximum,
+            ));
+            start = end;
+        }
+        Ok(SdbgBucketOutput {
+            bucket,
+            items: output,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,7 +407,7 @@ pub(crate) enum RowMultiplicity {
 }
 
 #[derive(Clone, Debug)]
-struct OutputItem {
+pub(crate) struct OutputItem {
     w: u8,
     last: u8,
     tip: bool,
@@ -149,34 +424,65 @@ pub fn run(options: &Seq2SdbgOptions) -> Result<SdbgBuildStats, String> {
     let activity = ParallelActivity::default();
     let (sequences, mercy_edges, auxiliary_lookup_bytes) =
         prepare_sequences(options, &pool, &activity)?;
-    let resident_input_bytes = sequence_resident_bytes(&sequences);
-    let bucket_sizes = parallel_sequence_bucket_sizes(&sequences, options.k, &pool, &activity);
-    let row_bytes = estimated_row_bytes::<BwtRow>(options.k);
-    let memory_for_data = resident_input_bytes + sorting_overhead(options.n_threads);
-    let batches = bounded_bucket_batches(
-        &bucket_sizes,
-        options.host_mem,
-        options.mem_flag,
-        options.n_threads,
-        3 * row_bytes,
-        memory_for_data,
-    );
-    let batch_peak = resident_input_bytes
-        + sorting_overhead(options.n_threads)
-        + 3 * largest_batch(&batches, &bucket_sizes) * row_bytes;
+    let input = PackedSequenceInput::from_records(sequences);
+    let resident_input_bytes = input.resident_bytes();
     let mut writer = SdbgWriter::new(&options.output_prefix, options.k, options.n_threads)?;
-    for batch in batches {
-        let selected = selection_table(&batch);
-        let groups = parallel_sequence_groups(&sequences, options.k, &pool, &activity, &selected);
-        writer.write_groups(groups, RowMultiplicity::Maximum)?;
-    }
+    let engine_stats =
+        stream_sequence_differential(&mut writer, &input, options, &pool, &activity)?;
     let mut stats = writer.finish()?;
     stats.mercy_edges = mercy_edges;
     stats.parallel_workers = stats.parallel_workers.max(activity.peak());
     stats.resident_input_bytes = resident_input_bytes;
-    stats.estimated_peak_bytes = batch_peak
-        .max(resident_input_bytes + auxiliary_lookup_bytes + sorting_overhead(options.n_threads));
+    stats.estimated_peak_bytes = resident_input_bytes
+        + auxiliary_lookup_bytes
+        + sorting_overhead(options.n_threads)
+        + engine_stats.sort_working_bytes as usize;
     stats.auxiliary_lookup_bytes = auxiliary_lookup_bytes;
+    Ok(stats)
+}
+
+fn stream_sequence_differential(
+    writer: &mut SdbgWriter,
+    input: &PackedSequenceInput,
+    options: &Seq2SdbgOptions,
+    pool: &ThreadPool,
+    activity: &ParallelActivity,
+) -> Result<EngineStats, String> {
+    match options.k - 1 {
+        1..=32 => run_packed_sequence_engine::<1>(writer, input, options, pool, activity),
+        33..=64 => run_packed_sequence_engine::<2>(writer, input, options, pool, activity),
+        65..=96 => run_packed_sequence_engine::<3>(writer, input, options, pool, activity),
+        97..=128 => run_packed_sequence_engine::<4>(writer, input, options, pool, activity),
+        129..=160 => run_packed_sequence_engine::<5>(writer, input, options, pool, activity),
+        161..=192 => run_packed_sequence_engine::<6>(writer, input, options, pool, activity),
+        193..=224 => run_packed_sequence_engine::<7>(writer, input, options, pool, activity),
+        225..=256 => run_packed_sequence_engine::<8>(writer, input, options, pool, activity),
+        _ => unreachable!(),
+    }
+}
+
+fn run_packed_sequence_engine<const WORDS: usize>(
+    writer: &mut SdbgWriter,
+    input: &PackedSequenceInput,
+    options: &Seq2SdbgOptions,
+    pool: &ThreadPool,
+    activity: &ParallelActivity,
+) -> Result<EngineStats, String> {
+    let engine = SequenceEngine::<WORDS> {
+        input,
+        k: options.k,
+        activity,
+    };
+    let stats = run_engine_with_consumer(
+        &engine,
+        pool,
+        options.host_mem as u64,
+        options.mem_flag,
+        options.n_threads,
+        &mut |bucket| writer.write_prepared_bucket(bucket),
+    )?;
+    writer.memory_passes += stats.lv1_iterations;
+    writer.engine_stats = stats;
     Ok(stats)
 }
 
@@ -218,7 +524,7 @@ fn prepare_sequences(
         let solid_edges = sequences
             .iter()
             .map(|record| record.sequence.as_slice())
-            .collect::<BTreeSet<_>>();
+            .collect::<HashSet<_>>();
         auxiliary_lookup_bytes = solid_edges.len() * (size_of::<&[u8]>() + 64);
         let candidates = read_binary_sequences(&suffixed_path(&options.input_prefix, ".cand"))?;
         auxiliary_lookup_bytes += candidates.capacity() * size_of::<Vec<u8>>()
@@ -304,7 +610,7 @@ fn sequence_resident_bytes(sequences: &Vec<SequenceRecord>) -> usize {
 
 fn mercy_for_candidate(
     candidate: Vec<u8>,
-    solid_edges: &BTreeSet<&[u8]>,
+    solid_edges: &HashSet<&[u8]>,
     k: usize,
 ) -> Vec<SequenceRecord> {
     let mut additions = Vec::new();
@@ -353,6 +659,25 @@ fn parallel_sequence_bucket_sizes(
     pool: &ThreadPool,
     activity: &ParallelActivity,
 ) -> [usize; NUM_BUCKETS] {
+    match k - 1 {
+        1..=32 => parallel_packed_sequence_bucket_sizes::<1>(sequences, k, pool, activity),
+        33..=64 => parallel_packed_sequence_bucket_sizes::<2>(sequences, k, pool, activity),
+        65..=96 => parallel_packed_sequence_bucket_sizes::<3>(sequences, k, pool, activity),
+        97..=128 => parallel_packed_sequence_bucket_sizes::<4>(sequences, k, pool, activity),
+        129..=160 => parallel_packed_sequence_bucket_sizes::<5>(sequences, k, pool, activity),
+        161..=192 => parallel_packed_sequence_bucket_sizes::<6>(sequences, k, pool, activity),
+        193..=224 => parallel_packed_sequence_bucket_sizes::<7>(sequences, k, pool, activity),
+        225..=256 => parallel_packed_sequence_bucket_sizes::<8>(sequences, k, pool, activity),
+        _ => parallel_generic_sequence_bucket_sizes(sequences, k, pool, activity),
+    }
+}
+
+fn parallel_generic_sequence_bucket_sizes(
+    sequences: &[SequenceRecord],
+    k: usize,
+    pool: &ThreadPool,
+    activity: &ParallelActivity,
+) -> [usize; NUM_BUCKETS] {
     let counts = (0..NUM_BUCKETS)
         .map(|_| AtomicUsize::new(0))
         .collect::<Vec<_>>();
@@ -373,65 +698,89 @@ fn parallel_sequence_bucket_sizes(
     sizes
 }
 
-fn parallel_sequence_groups(
+fn parallel_packed_sequence_bucket_sizes<const WORDS: usize>(
     sequences: &[SequenceRecord],
     k: usize,
     pool: &ThreadPool,
     activity: &ParallelActivity,
-    selected: &[bool; NUM_BUCKETS],
-) -> BTreeMap<Vec<u8>, Vec<BwtRow>> {
-    let mut groups = BTreeMap::<Vec<u8>, Vec<BwtRow>>::new();
-    for chunk_start in (0..sequences.len()).step_by(SEQUENCE_CHUNK) {
-        let end = (chunk_start + SEQUENCE_CHUNK).min(sequences.len());
-        let partials = pool.install(|| {
-            (chunk_start..end)
-                .into_par_iter()
-                .map(|sequence_id| {
-                    let _active = activity.enter();
-                    let mut local = Vec::new();
-                    for_each_sequence_row_at(sequences, sequence_id, k, |s, row| {
-                        if selected[bucket_for(&s)] {
-                            local.push((s, row));
-                        }
-                    });
-                    local
-                })
-                .collect::<Vec<_>>()
-        });
-        for local in partials {
-            for (s, row) in local {
-                groups.entry(s).or_default().push(row);
+) -> [usize; NUM_BUCKETS] {
+    let counts = (0..NUM_BUCKETS)
+        .map(|_| AtomicUsize::new(0))
+        .collect::<Vec<_>>();
+    pool.install(|| {
+        (0..sequences.len())
+            .into_par_iter()
+            .for_each(|sequence_id| {
+                let _active = activity.enter();
+                for_each_packed_sequence_row_at::<WORDS>(
+                    sequences,
+                    sequence_id,
+                    k,
+                    |_, bucket, _| {
+                        counts[bucket].fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
+                .expect("row counting callback failed");
+            });
+    });
+    let mut sizes = [0_usize; NUM_BUCKETS];
+    for (bucket, count) in counts.iter().enumerate() {
+        sizes[bucket] = count.load(Ordering::Relaxed);
+    }
+    sizes
+}
+
+fn for_each_packed_sequence_row_at<const WORDS: usize>(
+    sequences: &[SequenceRecord],
+    sequence_id: usize,
+    k: usize,
+    mut callback: impl FnMut(Kmer<WORDS>, usize, BwtRow) -> Result<(), String>,
+) -> Result<(), String> {
+    let record = &sequences[sequence_id];
+    if record.sequence.len() < k + 1 {
+        return Ok(());
+    }
+    let reverse = reverse_complement(&record.sequence);
+    for orientation in [&record.sequence, &reverse] {
+        let mut key = Kmer::<WORDS>::from_ascii(&orientation[..k - 1]);
+        for offset in 0..=orientation.len() - k + 1 {
+            let full = offset + k <= orientation.len();
+            let a = if full {
+                orientation[offset + k - 1]
+            } else {
+                SENTINEL
+            };
+            let b = if offset == 0 {
+                SENTINEL
+            } else {
+                orientation[offset - 1]
+            };
+            let multiplicity = if offset > 0 && full {
+                record.multiplicity
+            } else {
+                0
+            };
+            let bucket = (key.words()[0] >> 48) as usize;
+            callback(key, bucket, BwtRow { a, b, multiplicity })?;
+            if offset + k - 1 < orientation.len() {
+                key.shift_append(orientation[offset + k - 1], k - 1);
             }
         }
     }
-    groups
+    Ok(())
+}
+
+pub(crate) fn unpack_sequence_key<const WORDS: usize>(key: Kmer<WORDS>, len: usize) -> Vec<u8> {
+    (0..len).map(|index| key.base_at(index)).collect()
 }
 
 fn sorting_overhead(n_threads: usize) -> usize {
     3 * NUM_BUCKETS * size_of::<usize>()
         + NUM_BUCKETS * size_of::<SdbgBucketRecord>()
+        + crate::differential_sort::metadata_bytes(n_threads)
         + n_threads.max(1) * 131_072
         + 65_536
-}
-
-fn estimated_row_bytes<T>(k: usize) -> usize {
-    3 * size_of::<T>() + 3 * k + 768
-}
-
-fn largest_batch(batches: &[Vec<usize>], bucket_sizes: &[usize; NUM_BUCKETS]) -> usize {
-    batches
-        .iter()
-        .map(|batch| batch.iter().map(|bucket| bucket_sizes[*bucket]).sum())
-        .max()
-        .unwrap_or(0)
-}
-
-fn selection_table(batch: &[usize]) -> [bool; NUM_BUCKETS] {
-    let mut selected = [false; NUM_BUCKETS];
-    for bucket in batch {
-        selected[*bucket] = true;
-    }
-    selected
 }
 
 fn validate(options: &Seq2SdbgOptions) -> Result<(), String> {
@@ -516,6 +865,7 @@ fn read_edges(prefix: &Path) -> Result<Vec<SequenceRecord>, String> {
         buckets.push((bucket_id, file_id, file_offset, total));
     }
     let mut records = Vec::with_capacity(num_edges);
+    let mut words = vec![0_u32; words_per_edge];
     if is_sorted != 0 {
         for (_, file_id, file_offset, total) in buckets {
             if file_id < 0 {
@@ -530,7 +880,7 @@ fn read_edges(prefix: &Path) -> Result<Vec<SequenceRecord>, String> {
                 ))
                 .map_err(|error| error.to_string())?;
             for _ in 0..total {
-                records.push(read_edge(&mut reader, edge_k, words_per_edge)?);
+                records.push(read_edge(&mut reader, edge_k, &mut words)?);
             }
         }
     } else {
@@ -542,7 +892,7 @@ fn read_edges(prefix: &Path) -> Result<Vec<SequenceRecord>, String> {
                 File::open(suffixed_path(prefix, ".edges.0")).map_err(|error| error.to_string())?;
             let mut reader = BufReader::new(file);
             for _ in 0..num_edges {
-                records.push(read_edge(&mut reader, edge_k, words_per_edge)?);
+                records.push(read_edge(&mut reader, edge_k, &mut words)?);
             }
         }
     }
@@ -552,10 +902,9 @@ fn read_edges(prefix: &Path) -> Result<Vec<SequenceRecord>, String> {
 fn read_edge(
     reader: &mut dyn Read,
     edge_k: usize,
-    words_per_edge: usize,
+    words: &mut [u32],
 ) -> Result<SequenceRecord, String> {
-    let mut words = vec![0_u32; words_per_edge];
-    for word in &mut words {
+    for word in words.iter_mut() {
         let mut bytes = [0; 4];
         reader
             .read_exact(&mut bytes)
@@ -565,11 +914,43 @@ fn read_edge(
     let sequence = (0..edge_k + 1)
         .map(|index| compact_base(&words, index))
         .collect();
-    let multiplicity = (words[words_per_edge - 1] & MAX_MULTIPLICITY as u32) as u16;
+    let multiplicity = (words[words.len() - 1] & MAX_MULTIPLICITY as u32) as u16;
     Ok(SequenceRecord {
         sequence,
         multiplicity,
     })
+}
+
+pub(crate) fn read_binary_package(path: &Path) -> Result<SequencePackage, String> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(file);
+    let mut package = SequencePackage::new();
+    let mut words = Vec::new();
+    loop {
+        let mut length_bytes = [0; 4];
+        match reader.read(&mut length_bytes[..1]) {
+            Ok(0) => break,
+            Ok(1) => {}
+            Ok(_) => unreachable!(),
+            Err(error) => return Err(error.to_string()),
+        }
+        reader
+            .read_exact(&mut length_bytes[1..])
+            .map_err(|error| format!("truncated binary sequence length: {error}"))?;
+        let length = u32::from_le_bytes(length_bytes) as usize;
+        words.clear();
+        words.resize(length.div_ceil(BASES_PER_WORD), 0_u32);
+        for word in &mut words {
+            let mut bytes = [0; 4];
+            reader
+                .read_exact(&mut bytes)
+                .map_err(|error| format!("truncated binary sequence: {error}"))?;
+            *word = u32::from_le_bytes(bytes);
+        }
+        package.append_compact_sequence(&words, length);
+    }
+    package.build_index();
+    Ok(package)
 }
 
 pub(crate) fn read_binary_sequences(path: &Path) -> Result<Vec<Vec<u8>>, String> {
@@ -673,7 +1054,7 @@ fn read_contig_records(
     Ok(records)
 }
 
-fn contains_edge(edges: &BTreeSet<&[u8]>, edge: &[u8]) -> bool {
+fn contains_edge(edges: &HashSet<&[u8]>, edge: &[u8]) -> bool {
     if edges.contains(edge) {
         return true;
     }
@@ -705,6 +1086,7 @@ pub(crate) fn reverse_complement(sequence: &[u8]) -> Vec<u8> {
     sequence.iter().rev().map(|base| 3 - *base).collect()
 }
 
+#[inline(always)]
 pub(crate) fn compact_base(words: &[u32], index: usize) -> u8 {
     let shift = 2 * (BASES_PER_WORD - 1 - index % BASES_PER_WORD);
     ((words[index / BASES_PER_WORD] >> shift) & 3) as u8
@@ -733,9 +1115,10 @@ pub(crate) struct SdbgWriter {
     n_threads: usize,
     words_per_tip_label: usize,
     rank: usize,
-    memory_passes: usize,
-    pool: ThreadPool,
+    pub(crate) memory_passes: usize,
     activity: ParallelActivity,
+    pub(crate) engine_stats: EngineStats,
+    current_bucket: Option<(usize, SdbgBucketRecord)>,
 }
 
 impl SdbgWriter {
@@ -749,10 +1132,6 @@ impl SdbgWriter {
                 .map_err(|error| error.to_string())?;
             files.push(BufWriter::new(file));
         }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(n_threads)
-            .build()
-            .map_err(|error| error.to_string())?;
         Ok(Self {
             files,
             offsets: vec![0; n_threads],
@@ -763,101 +1142,78 @@ impl SdbgWriter {
             words_per_tip_label: k.div_ceil(BASES_PER_WORD),
             rank: 0,
             memory_passes: 0,
-            pool,
             activity: ParallelActivity::default(),
+            engine_stats: EngineStats::default(),
+            current_bucket: None,
         })
     }
 
-    pub fn write_groups(
-        &mut self,
-        groups: BTreeMap<Vec<u8>, Vec<BwtRow>>,
-        multiplicity_mode: RowMultiplicity,
-    ) -> Result<(), String> {
-        self.memory_passes += 1;
-        let mut buckets = BTreeMap::<usize, Vec<(Vec<u8>, Vec<BwtRow>)>>::new();
-        for (s, rows) in groups {
-            buckets.entry(bucket_for(&s)).or_default().push((s, rows));
-        }
-        let mut ranked = buckets.into_iter().collect::<Vec<_>>();
-        ranked.sort_unstable_by(|a, b| {
-            let size_a = a.1.iter().map(|(_, rows)| rows.len()).sum::<usize>();
-            let size_b = b.1.iter().map(|(_, rows)| rows.len()).sum::<usize>();
-            size_b.cmp(&size_a).then(b.0.cmp(&a.0))
-        });
-
-        let words_per_tip_label = self.words_per_tip_label;
-        let processed = self.pool.install(|| {
-            ranked
-                .into_par_iter()
-                .map(|(bucket_id, mut bucket_groups)| {
-                    let _active = self.activity.enter();
-                    let mut output = Vec::new();
-                    bucket_groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    for (s, mut rows) in bucket_groups {
-                        rows.sort_unstable_by_key(|row| {
-                            (
-                                u8::from(row.a != SENTINEL),
-                                row.a,
-                                row.b,
-                                Reverse(row.multiplicity),
-                            )
-                        });
-                        output.extend(postprocess_rows(
-                            &s,
-                            &rows,
-                            words_per_tip_label,
-                            multiplicity_mode,
-                        ));
-                    }
-                    (bucket_id, output)
-                })
-                .collect::<Vec<_>>()
-        });
-        for (bucket_id, items) in processed {
-            let file_id = self.rank % self.n_threads;
-            self.rank += 1;
-            let mut record = SdbgBucketRecord {
+    pub(crate) fn begin_bucket(&mut self, bucket_id: usize) {
+        debug_assert!(self.current_bucket.is_none());
+        let file_id = self.rank % self.n_threads;
+        self.rank += 1;
+        self.current_bucket = Some((
+            bucket_id,
+            SdbgBucketRecord {
                 file_id,
                 bucket_id,
                 starting_offset: self.offsets[file_id],
                 ..Default::default()
-            };
-            for item in items {
-                record.num_items += 1;
-                record.num_w[item.w as usize] += 1;
-                record.ones_in_last += item.last as usize;
-                let small_multiplicity = item.multiplicity.min(SMALL_MUL_SENTINEL as u16) as u8;
-                let packed =
-                    SdbgItem::new(item.w, item.last, u8::from(item.tip), small_multiplicity);
+            },
+        ));
+    }
+
+    pub(crate) fn write_prepared_bucket(&mut self, bucket: SdbgBucketOutput) -> Result<(), String> {
+        self.begin_bucket(bucket.bucket);
+        for item in bucket.items {
+            self.write_item(item)?;
+        }
+        self.finish_bucket();
+        Ok(())
+    }
+
+    fn write_item(&mut self, item: OutputItem) -> Result<(), String> {
+        let (_, record) = self.current_bucket.as_mut().expect("bucket not started");
+        let file_id = record.file_id;
+        record.num_items += 1;
+        record.num_w[item.w as usize] += 1;
+        record.ones_in_last += item.last as usize;
+        let small_multiplicity = item.multiplicity.min(SMALL_MUL_SENTINEL as u16) as u8;
+        let packed = SdbgItem::new(item.w, item.last, u8::from(item.tip), small_multiplicity);
+        self.files[file_id]
+            .write_all(&packed.to_le_bytes())
+            .map_err(|error| error.to_string())?;
+        self.offsets[file_id] += 2;
+        if item.multiplicity > MAX_SMALL_MUL as u16 {
+            self.files[file_id]
+                .write_all(&item.multiplicity.to_le_bytes())
+                .map_err(|error| error.to_string())?;
+            self.offsets[file_id] += 2;
+            record.num_large_mul += 1;
+        }
+        if item.tip {
+            record.num_tips += 1;
+            for word in item.tip_label {
                 self.files[file_id]
-                    .write_all(&packed.to_le_bytes())
+                    .write_all(&word.to_le_bytes())
                     .map_err(|error| error.to_string())?;
-                self.offsets[file_id] += 2;
-                if item.multiplicity > MAX_SMALL_MUL as u16 {
-                    self.files[file_id]
-                        .write_all(&item.multiplicity.to_le_bytes())
-                        .map_err(|error| error.to_string())?;
-                    self.offsets[file_id] += 2;
-                    record.num_large_mul += 1;
-                }
-                if item.tip {
-                    record.num_tips += 1;
-                    for word in item.tip_label {
-                        self.files[file_id]
-                            .write_all(&word.to_le_bytes())
-                            .map_err(|error| error.to_string())?;
-                        self.offsets[file_id] += 4;
-                    }
-                }
-            }
-            if record.num_items > 0 {
-                self.records[bucket_id] = record;
+                self.offsets[file_id] += 4;
             }
         }
         Ok(())
     }
 
+    pub(crate) fn finish_bucket(&mut self) {
+        let (bucket_id, record) = self.current_bucket.take().expect("bucket not started");
+        if record.num_items > 0 {
+            self.records[bucket_id] = record;
+        }
+    }
+
     pub fn finish(mut self) -> Result<SdbgBuildStats, String> {
+        if self.current_bucket.is_some() {
+            return Err("unfinished SdBG bucket".to_string());
+        }
         for file in &mut self.files {
             file.flush().map_err(|error| error.to_string())?;
         }
@@ -876,6 +1232,11 @@ impl SdbgWriter {
             resident_input_bytes: 0,
             estimated_peak_bytes: 0,
             auxiliary_lookup_bytes: 0,
+            temp_files_remaining: self.engine_stats.temp_files_remaining,
+            lv1_iterations: self.engine_stats.lv1_iterations,
+            differential_offsets: self.engine_stats.differential_offsets,
+            large_differences: self.engine_stats.large_differences,
+            sort_working_bytes: self.engine_stats.sort_working_bytes,
         };
         let info = File::create(suffixed_path(&self.prefix, ".sdbg_info"))
             .map_err(|error| error.to_string())?;
@@ -886,49 +1247,21 @@ impl SdbgWriter {
     }
 }
 
-pub(crate) fn bounded_bucket_batches(
-    bucket_sizes: &[usize; NUM_BUCKETS],
-    host_mem: f64,
-    mem_flag: i32,
-    n_threads: usize,
-    bytes_per_row: usize,
-    memory_for_data: usize,
-) -> Vec<Vec<usize>> {
-    let mut ranked = bucket_sizes
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, size)| *size > 0)
-        .collect::<Vec<_>>();
-    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
-    let total = ranked.iter().map(|(_, size)| *size).sum::<usize>();
-    if total == 0 {
-        return vec![Vec::new()];
-    }
-    let max_bucket = ranked[0].1;
-    let desired = match mem_flag {
-        0 => (total / 128).max(max_bucket),
-        1 => (3 * total / ranked.len().max(1) * n_threads.max(1)).max(max_bucket),
-        _ => total,
-    };
-    let available = (host_mem - memory_for_data as f64).max(0.0) as usize / bytes_per_row.max(1);
-    let capacity = desired.min(available).max(max_bucket).min(total).max(1);
-    let mut batches = Vec::new();
-    let mut current = Vec::new();
-    let mut current_size = 0;
-    for (bucket, size) in ranked {
-        if !current.is_empty() && current_size + size > capacity {
-            batches.push(current);
-            current = Vec::new();
-            current_size = 0;
-        }
-        current.push(bucket);
-        current_size += size;
-    }
-    if !current.is_empty() {
-        batches.push(current);
-    }
-    batches
+pub(crate) fn prepare_output_items(
+    sequence: &[u8],
+    mut rows: Vec<BwtRow>,
+    words_per_tip_label: usize,
+    multiplicity_mode: RowMultiplicity,
+) -> Vec<OutputItem> {
+    rows.sort_unstable_by_key(|row| {
+        (
+            u8::from(row.a != SENTINEL),
+            row.a,
+            row.b,
+            Reverse(row.multiplicity),
+        )
+    });
+    postprocess_rows(sequence, &rows, words_per_tip_label, multiplicity_mode)
 }
 
 fn postprocess_rows(
@@ -1026,4 +1359,80 @@ pub(crate) fn suffixed_path(prefix: &Path, suffix: &str) -> PathBuf {
     let mut path = OsString::from(prefix.as_os_str());
     path.push(suffix);
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_bucket_scan_matches_full_kmer_oracle() {
+        let input = PackedSequenceInput::from_records(
+            (0..4)
+                .map(|sequence_id| SequenceRecord {
+                    sequence: (0..300 + sequence_id)
+                        .map(|index| ((index * 5 + sequence_id + index / 7) % 4) as u8)
+                        .collect(),
+                    multiplicity: 1,
+                })
+                .collect(),
+        );
+        for sequence_id in 0..input.package.seq_count() {
+            for k in [3, 5, 7, 9, 21, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255] {
+                let mut actual = Vec::new();
+                input
+                    .scan_buckets(sequence_id, k, &mut |bucket, offset| {
+                        actual.push((bucket, offset));
+                        Ok(())
+                    })
+                    .unwrap();
+                let length = input.package.sequence_length(sequence_id);
+                let base_offset = input.package.sequence_start(sequence_id);
+                let mut expected = Vec::new();
+                for offset in 0..=length - k + 1 {
+                    for strand in 0..2_u8 {
+                        let key = input.key_at::<8>(sequence_id, offset, k - 1, strand);
+                        expected.push((
+                            (key.words()[0] >> 48) as usize,
+                            (((base_offset + offset) << 1) | usize::from(strand)) as i64,
+                        ));
+                    }
+                }
+                assert_eq!(actual, expected, "sequence={sequence_id} k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_sequence_keys_match_base_oracle_at_all_alignments() {
+        let input = PackedSequenceInput::from_records(
+            (0..4)
+                .map(|sequence_id| SequenceRecord {
+                    sequence: (0..300 + sequence_id)
+                        .map(|index| ((index * 5 + sequence_id + index / 7) % 4) as u8)
+                        .collect(),
+                    multiplicity: 1,
+                })
+                .collect(),
+        );
+        for sequence_id in 0..input.package.seq_count() {
+            for key_len in [1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255] {
+                for offset in [0, 1, 7, 15, 16, 17, 31, 44] {
+                    for strand in [0, 1] {
+                        let expected = (0..key_len)
+                            .map(|index| input.base(sequence_id, offset + index, strand))
+                            .collect::<Vec<_>>();
+                        let actual = unpack_sequence_key(
+                            input.key_at::<8>(sequence_id, offset, key_len, strand),
+                            key_len,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "sequence={sequence_id} offset={offset} len={key_len} strand={strand}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

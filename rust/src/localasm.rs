@@ -1,10 +1,11 @@
-use crate::idba::launch_idba;
+use crate::flat_hash::{FlatXxhMap, Xxh3Key};
+use crate::idba::launch_idba_encoded;
 use crate::io::{Input, finish_input};
 use crate::read_lib::{SequenceLib, SequenceLibCollection, SequencePackage};
 use crate::sequence::FastxReader;
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -79,17 +80,213 @@ impl MappingRecord {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SeedEntry {
-    contig_id: u32,
-    contig_offset: u32,
+const SEED_AMBIGUOUS: u64 = 1_u64 << 63;
+
+#[inline(always)]
+fn encode_seed_entry(contig_id: u32, contig_offset: u32, strand: u8) -> u64 {
+    (u64::from(contig_id) << 32) | (u64::from(contig_offset) << 1) | u64::from(strand)
+}
+
+#[inline(always)]
+fn decode_seed_entry(encoded: u64) -> (u32, u32, u8) {
+    (
+        (encoded >> 32) as u32,
+        ((encoded & 0xffff_ffff) >> 1) as u32,
+        (encoded & 1) as u8,
+    )
+}
+
+trait EncodedQuery {
+    fn len(&self) -> usize;
+    fn base(&self, index: usize) -> u8;
+
+    fn packed_words(&self) -> Option<(&[u32], usize)> {
+        None
+    }
+}
+
+struct PackedQuery<'a> {
+    words: &'a [u32],
+    start_offset: usize,
+    length: usize,
+}
+
+impl<'a> PackedQuery<'a> {
+    fn new(package: &'a SequencePackage, id: usize) -> Self {
+        let (_, length, words, start_offset) = package.sequence_metadata(id);
+        Self {
+            words,
+            start_offset,
+            length,
+        }
+    }
+}
+
+impl EncodedQuery for PackedQuery<'_> {
+    fn len(&self) -> usize {
+        self.length
+    }
+
+    fn base(&self, index: usize) -> u8 {
+        let index = self.start_offset + index;
+        ((self.words[index / 16] >> (2 * (15 - index % 16))) & 3) as u8
+    }
+
+    fn packed_words(&self) -> Option<(&[u32], usize)> {
+        Some((self.words, self.start_offset))
+    }
+}
+
+#[inline(always)]
+fn packed_match_word(
+    words: &[u32],
+    start_offset: usize,
+    from: usize,
+    len: usize,
     strand: u8,
-    ambiguous: bool,
+) -> u32 {
+    debug_assert!((1..=16).contains(&len));
+    let packed_from = start_offset + from;
+    let word_index = packed_from / 16;
+    let word_shift = packed_from % 16;
+    let mut word = words[word_index] << (word_shift * 2);
+    if 16 - word_shift < len {
+        word |= words[word_index + 1] >> ((16 - word_shift) * 2);
+    }
+    if len < 16 {
+        word >>= (16 - len) * 2;
+        word <<= (16 - len) * 2;
+    }
+    if strand != 0 {
+        let swapped = ((word & 0x5555_5555) << 1) | ((word & 0xaaaa_aaaa) >> 1);
+        word = !swapped.reverse_bits();
+        word <<= (16 - len) * 2;
+    }
+    word
+}
+
+#[inline(always)]
+fn packed_mismatch(left: u32, right: u32) -> i32 {
+    let mut difference = left ^ right;
+    difference |= difference >> 1;
+    (difference & 0x5555_5555).count_ones() as i32
+}
+
+struct AsciiQuery<'a>(&'a [u8]);
+
+impl EncodedQuery for AsciiQuery<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn base(&self, index: usize) -> u8 {
+        match self.0[index] {
+            b'A' | b'a' => 0,
+            b'C' | b'c' => 1,
+            b'G' | b'g' | b'N' | b'n' => 2,
+            b'T' | b't' => 3,
+            _ => 0,
+        }
+    }
+}
+
+struct SliceQuery<'a>(&'a [u8]);
+
+impl EncodedQuery for SliceQuery<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn base(&self, index: usize) -> u8 {
+        self.0[index]
+    }
+}
+
+trait LocalSeedKey: Xxh3Key + Default + Copy + Eq {
+    fn from_u128(key: u128) -> Self;
+}
+
+impl LocalSeedKey for u64 {
+    fn from_u128(key: u128) -> Self {
+        key as u64
+    }
+}
+
+impl LocalSeedKey for u128 {
+    fn from_u128(key: u128) -> Self {
+        key
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SeedSlot<K> {
+    key: K,
+    hash: u64,
+    query_strand: bool,
+}
+
+#[inline(always)]
+fn fill_seed_slot<Q: EncodedQuery, K: LocalSeedKey>(
+    position: usize,
+    query: &Q,
+    k: usize,
+    mask: u128,
+    forward: &mut u128,
+    reverse: &mut u128,
+    index: &FlatXxhMap<K, u64>,
+    slots: &mut [SeedSlot<K>; 8],
+) {
+    if position > 0 {
+        let base = u128::from(query.base(k - 1 + position) & 3);
+        *forward = ((*forward << 2) | base) & mask;
+        *reverse = (*reverse >> 2) | ((3 - base) << (2 * (k - 1)));
+    }
+    let (key, query_strand) = canonical_seed(*forward, *reverse);
+    let key = K::from_u128(key);
+    let hash = key.xxh3_hash();
+    index.prefetch_hash(hash);
+    slots[position & 7] = SeedSlot {
+        key,
+        hash,
+        query_strand,
+    };
+}
+
+#[derive(Debug)]
+enum SeedIndex {
+    Narrow(FlatXxhMap<u64, u64>),
+    Wide(FlatXxhMap<u128, u64>),
+}
+
+impl SeedIndex {
+    fn new(seed_kmer_size: usize) -> Self {
+        if seed_kmer_size <= 32 {
+            Self::Narrow(FlatXxhMap::new())
+        } else {
+            Self::Wide(FlatXxhMap::new())
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Narrow(index) => index.is_empty(),
+            Self::Wide(index) => index.is_empty(),
+        }
+    }
+}
+
+fn insert_seed<K: LocalSeedKey>(index: &mut FlatXxhMap<K, u64>, key: u128, entry: u64) {
+    let key = K::from_u128(key);
+    if let Some(old) = index.get_mut(&key) {
+        *old |= SEED_AMBIGUOUS;
+    } else {
+        index.get_or_insert(key, entry);
+    }
 }
 
 #[derive(Debug)]
 pub struct HashMapper {
-    index: HashMap<u128, SeedEntry>,
+    index: SeedIndex,
     refseq: SequencePackage,
     seed_kmer_size: usize,
     min_mapped_len: i32,
@@ -99,7 +296,7 @@ pub struct HashMapper {
 impl Default for HashMapper {
     fn default() -> Self {
         Self {
-            index: HashMap::new(),
+            index: SeedIndex::new(31),
             refseq: SequencePackage::new(),
             seed_kmer_size: 31,
             min_mapped_len: 50,
@@ -123,7 +320,7 @@ impl HashMapper {
             return Err("local: sparsity must be positive".to_string());
         }
         self.seed_kmer_size = seed_kmer_size as usize;
-        self.index.clear();
+        self.index = SeedIndex::new(self.seed_kmer_size);
         self.refseq.clear();
         validate_contig_info(contig_file.as_ref())?;
         let mut input = Input::file(contig_file.as_ref())?;
@@ -140,15 +337,11 @@ impl HashMapper {
                     &sequence[offset..offset + self.seed_kmer_size],
                     self.seed_kmer_size,
                 );
-                self.index
-                    .entry(key)
-                    .and_modify(|entry| entry.ambiguous = true)
-                    .or_insert(SeedEntry {
-                        contig_id: contig_id as u32,
-                        contig_offset: offset as u32,
-                        strand: u8::from(reverse),
-                        ambiguous: false,
-                    });
+                let entry = encode_seed_entry(contig_id as u32, offset as u32, u8::from(reverse));
+                match &mut self.index {
+                    SeedIndex::Narrow(index) => insert_seed(index, key, entry),
+                    SeedIndex::Wide(index) => insert_seed(index, key, entry),
+                }
             }
         }
         Ok(())
@@ -164,40 +357,90 @@ impl HashMapper {
     }
 
     pub fn try_map(&self, query: &[u8], query_id: u64) -> MappingRecord {
-        self.try_map_encoded(&normalize_sequence(query), query_id)
+        self.try_map_encoded(&AsciiQuery(query), query_id)
     }
 
-    fn try_map_encoded(&self, query: &[u8], query_id: u64) -> MappingRecord {
+    fn try_map_encoded<Q: EncodedQuery>(&self, query: &Q, query_id: u64) -> MappingRecord {
         let bad = MappingRecord::invalid(query_id);
         if query.len() < self.seed_kmer_size || query.len() < 50 || self.index.is_empty() {
             return bad;
         }
-        let mut first = Vec::with_capacity(3);
+        match &self.index {
+            SeedIndex::Narrow(index) => self.try_map_with_index(query, query_id, index),
+            SeedIndex::Wide(index) => self.try_map_with_index(query, query_id, index),
+        }
+    }
+
+    fn try_map_with_index<Q: EncodedQuery, K: LocalSeedKey>(
+        &self,
+        query: &Q,
+        query_id: u64,
+        index: &FlatXxhMap<K, u64>,
+    ) -> MappingRecord {
+        let bad = MappingRecord::invalid(query_id);
+        let mut first = [bad; 3];
+        let mut first_len = 0_usize;
         let mut overflow = Vec::new();
-        for seed_start in 0..=query.len() - self.seed_kmer_size {
-            let (key, query_strand) = seed_key(
-                &query[seed_start..seed_start + self.seed_kmer_size],
+        let (mut forward, mut reverse) = seed_pair(query, self.seed_kmer_size);
+        let mask = if self.seed_kmer_size == 64 {
+            u128::MAX
+        } else {
+            (1_u128 << (2 * self.seed_kmer_size)) - 1
+        };
+        let total_seeds = query.len() - self.seed_kmer_size + 1;
+        let warmup = total_seeds.min(8);
+        let empty_slot = SeedSlot {
+            key: K::default(),
+            hash: 0,
+            query_strand: false,
+        };
+        let mut slots = [empty_slot; 8];
+        for position in 0..warmup {
+            fill_seed_slot(
+                position,
+                query,
                 self.seed_kmer_size,
+                mask,
+                &mut forward,
+                &mut reverse,
+                index,
+                &mut slots,
             );
-            let Some(seed) = self.index.get(&key) else {
+        }
+        for seed_start in 0..total_seeds {
+            let slot = slots[seed_start & 7];
+            if seed_start + warmup < total_seeds {
+                fill_seed_slot(
+                    seed_start + warmup,
+                    query,
+                    self.seed_kmer_size,
+                    mask,
+                    &mut forward,
+                    &mut reverse,
+                    index,
+                    &mut slots,
+                );
+            }
+            let Some(seed) = index.get_with_hash(&slot.key, slot.hash) else {
                 continue;
             };
-            if seed.ambiguous {
+            if seed & SEED_AMBIGUOUS != 0 {
                 continue;
             }
+            let (contig_id, contig_offset, contig_strand) = decode_seed_entry(*seed);
             let seed_end = seed_start + self.seed_kmer_size - 1;
-            let contig_len = self.refseq.sequence_length(seed.contig_id as usize) as i32;
-            let mapping_strand = seed.strand ^ u8::from(query_strand);
+            let contig_len = self.refseq.sequence_length(contig_id as usize) as i32;
+            let mapping_strand = contig_strand ^ u8::from(slot.query_strand);
             let mut contig_from = if mapping_strand == 0 {
-                seed.contig_offset as i32 - seed_start as i32
+                contig_offset as i32 - seed_start as i32
             } else {
-                seed.contig_offset as i32 - (query.len() - self.seed_kmer_size - seed_start) as i32
+                contig_offset as i32 - (query.len() - self.seed_kmer_size - seed_start) as i32
             };
             let mut contig_to = if mapping_strand == 0 {
-                seed.contig_offset as i32 + self.seed_kmer_size as i32 - 1
+                contig_offset as i32 + self.seed_kmer_size as i32 - 1
                     + (query.len() - self.seed_kmer_size - seed_start) as i32
             } else {
-                seed.contig_offset as i32 + seed_end as i32
+                contig_offset as i32 + seed_end as i32
             };
             contig_from = contig_from.max(0);
             contig_to = contig_to.min(contig_len - 1);
@@ -206,17 +449,17 @@ impl HashMapper {
                 continue;
             }
             let query_from = if mapping_strand == 0 {
-                seed_start as i32 - (seed.contig_offset as i32 - contig_from)
+                seed_start as i32 - (contig_offset as i32 - contig_from)
             } else {
-                seed_end as i32 - (contig_to - seed.contig_offset as i32)
+                seed_end as i32 - (contig_to - contig_offset as i32)
             };
             let query_to = if mapping_strand == 0 {
-                seed_start as i32 + (contig_to - seed.contig_offset as i32)
+                seed_start as i32 + (contig_to - contig_offset as i32)
             } else {
-                seed_end as i32 + (seed.contig_offset as i32 - contig_from)
+                seed_end as i32 + (contig_offset as i32 - contig_from)
             };
             let record = MappingRecord {
-                contig_id: seed.contig_id,
+                contig_id,
                 contig_from,
                 contig_to,
                 query_id,
@@ -226,19 +469,20 @@ impl HashMapper {
                 strand: mapping_strand,
                 valid: true,
             };
-            if first
+            if first[..first_len]
                 .iter()
                 .any(|candidate: &MappingRecord| candidate.same_alignment(&record))
             {
                 continue;
             }
-            if first.len() < 3 {
-                first.push(record);
+            if first_len < first.len() {
+                first[first_len] = record;
+                first_len += 1;
             } else {
                 overflow.push(record);
             }
         }
-        if first.is_empty() {
+        if first_len == 0 {
             return bad;
         }
         overflow.sort_by(MappingRecord::alignment_cmp);
@@ -246,9 +490,8 @@ impl HashMapper {
 
         let mut best = bad;
         let mut max_match = 0;
-        for record in overflow.iter_mut().chain(first.iter_mut()) {
-            let contig = sequence(&self.refseq, record.contig_id as usize);
-            let match_bases = self.match_record(&query, &contig, record);
+        for record in overflow.iter_mut().chain(first[..first_len].iter_mut()) {
+            let match_bases = self.match_record(query, record);
             if match_bases == max_match {
                 best = bad;
             } else if match_bases > max_match {
@@ -260,7 +503,10 @@ impl HashMapper {
         best
     }
 
-    fn match_record(&self, query: &[u8], contig: &[u8], record: &MappingRecord) -> i32 {
+    fn match_record<Q: EncodedQuery>(&self, query: &Q, record: &MappingRecord) -> i32 {
+        if let Some((words, start_offset)) = query.packed_words() {
+            return self.match_packed(words, start_offset, record);
+        }
         let aligned_len = record.query_to - record.query_from + 1;
         let threshold = (self.similarity * f64::from(aligned_len)).round() as i32;
         let mut mismatches = 0;
@@ -268,12 +514,18 @@ impl HashMapper {
         while start <= record.query_to {
             let len = (record.query_to - start + 1).min(16);
             for offset in 0..len {
-                let reference = if record.strand == 0 {
-                    contig[(record.contig_from + start - record.query_from + offset) as usize]
+                let contig_offset = if record.strand == 0 {
+                    record.contig_from + start - record.query_from + offset
                 } else {
-                    3 - contig[(record.contig_to - (start - record.query_from) - offset) as usize]
+                    record.contig_to - (start - record.query_from) - offset
                 };
-                if query[(start + offset) as usize] != reference {
+                let mut reference = self
+                    .refseq
+                    .packed_base_at(record.contig_id as usize, contig_offset as usize);
+                if record.strand != 0 {
+                    reference = 3 - reference;
+                }
+                if query.base((start + offset) as usize) != reference {
                     mismatches += 1;
                 }
             }
@@ -283,6 +535,43 @@ impl HashMapper {
             start += 16;
         }
         aligned_len - mismatches
+    }
+
+    fn match_packed(
+        &self,
+        query_words: &[u32],
+        query_offset: usize,
+        record: &MappingRecord,
+    ) -> i32 {
+        let aligned_len = record.query_to - record.query_from + 1;
+        let threshold = (self.similarity * f64::from(aligned_len)).round() as i32;
+        let (reference_words, reference_offset) =
+            self.refseq.sequence_words(record.contig_id as usize);
+        let mut match_len = aligned_len;
+        let mut start = record.query_from;
+        while start <= record.query_to {
+            let len = (record.query_to - start + 1).min(16) as usize;
+            let query = packed_match_word(query_words, query_offset, start as usize, len, 0);
+            let relative = start - record.query_from;
+            let reference_from = if record.strand == 0 {
+                record.contig_from + relative
+            } else {
+                record.contig_to - relative - len as i32 + 1
+            };
+            let reference = packed_match_word(
+                reference_words,
+                reference_offset,
+                reference_from as usize,
+                len,
+                record.strand,
+            );
+            match_len -= packed_mismatch(query, reference);
+            if match_len < threshold {
+                return 0;
+            }
+            start += 16;
+        }
+        match_len
     }
 
     pub fn estimate_insert_size(&self, lib_collection: &SequenceLibCollection) -> Vec<InsertSize> {
@@ -308,8 +597,8 @@ impl HashMapper {
                         .filter_map(|index| {
                             let first_id = library.begin as usize + index;
                             let second_id = first_id + 1;
-                            let first = sequence(&lib_collection.package, first_id);
-                            let second = sequence(&lib_collection.package, second_id);
+                            let first = PackedQuery::new(&lib_collection.package, first_id);
+                            let second = PackedQuery::new(&lib_collection.package, second_id);
                             let rec1 = self.try_map_encoded(&first, first_id as u64);
                             let rec2 = self.try_map_encoded(&second, second_id as u64);
                             if !rec1.valid
@@ -365,11 +654,11 @@ impl HashMapper {
                 .into_par_iter()
                 .map(|index| {
                     let first_id = library.begin as usize + index;
-                    let first = sequence(&lib_collection.package, first_id);
+                    let first = PackedQuery::new(&lib_collection.package, first_id);
                     let rec1 = self.try_map_encoded(&first, first_id as u64);
                     if library.is_paired {
                         let second_id = first_id + 1;
-                        let second = sequence(&lib_collection.package, second_id);
+                        let second = PackedQuery::new(&lib_collection.package, second_id);
                         let rec2 = self.try_map_encoded(&second, second_id as u64);
                         (rec1, Some(rec2))
                     } else {
@@ -456,19 +745,6 @@ fn read_contigs(
     Ok(package)
 }
 
-fn normalize_sequence(sequence: &[u8]) -> Vec<u8> {
-    sequence
-        .iter()
-        .map(|base| match base {
-            b'A' | b'a' => 0,
-            b'C' | b'c' => 1,
-            b'G' | b'g' | b'N' | b'n' => 2,
-            b'T' | b't' => 3,
-            _ => 0,
-        })
-        .collect()
-}
-
 fn sequence(package: &SequencePackage, id: usize) -> Vec<u8> {
     (0..package.sequence_length(id))
         .map(|index| package.packed_base_at(id, index))
@@ -477,14 +753,21 @@ fn sequence(package: &SequencePackage, id: usize) -> Vec<u8> {
 
 fn seed_key(seed: &[u8], k: usize) -> (u128, bool) {
     debug_assert_eq!(seed.len(), k);
+    let (forward, reverse) = seed_pair(&SliceQuery(seed), k);
+    canonical_seed(forward, reverse)
+}
+
+fn seed_pair<Q: EncodedQuery>(seed: &Q, k: usize) -> (u128, u128) {
     let mut forward = 0_u128;
     let mut reverse = 0_u128;
-    for base in seed {
-        forward = (forward << 2) | u128::from(*base & 3);
+    for index in 0..k {
+        forward = (forward << 2) | u128::from(seed.base(index) & 3);
+        reverse = (reverse << 2) | u128::from(3 - (seed.base(k - 1 - index) & 3));
     }
-    for base in seed.iter().rev() {
-        reverse = (reverse << 2) | u128::from(3 - (*base & 3));
-    }
+    (forward, reverse)
+}
+
+fn canonical_seed(forward: u128, reverse: u128) -> (u128, bool) {
     if forward <= reverse {
         (forward, false)
     } else {
@@ -838,17 +1121,9 @@ fn run_local_assembly(options: &LocalAsmOption) -> Result<LocalAssemblyStats, St
             }
             let reads = select_read_ids(encoded)
                 .into_iter()
-                .map(|read_id| {
-                    let read_id = read_id as usize;
-                    (0..package.sequence_length(read_id))
-                        .map(|index| b"ACGT"[package.packed_base_at(read_id, index) as usize])
-                        .collect::<Vec<_>>()
-                })
+                .map(|read_id| sequence(&package, read_id as usize))
                 .collect::<Vec<_>>();
-            let contig = sequence(refseq, contig_id)
-                .into_iter()
-                .map(|base| b"ACGT"[base as usize])
-                .collect::<Vec<_>>();
+            let contig = sequence(refseq, contig_id);
             let range = max_local_range.max(0) as usize;
             let contig_end = if assembly_strand == 0 {
                 &contig[..range.min(contig.len())]
@@ -856,7 +1131,7 @@ fn run_local_assembly(options: &LocalAsmOption) -> Result<LocalAssemblyStats, St
                 &contig[contig.len().saturating_sub(range)..]
             };
             let assembled =
-                launch_idba(&reads, contig_end, options.kmin, options.kmax, options.step);
+                launch_idba_encoded(&reads, contig_end, options.kmin, options.kmax, options.step);
             assembled
                 .into_iter()
                 .enumerate()
@@ -914,4 +1189,108 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut value = OsString::from(path.as_os_str());
     value.push(suffix);
     value.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_query_direct_words_match_package_oracle() {
+        let mut package = SequencePackage::new();
+        for sequence in [&b"AACCGGTT"[..], &b"ACGTACGTACGTACGTA"[..], &b"TTGCA"[..]] {
+            package.append_string_sequence(sequence);
+        }
+        package.build_index();
+        for id in 0..package.seq_count() {
+            let query = PackedQuery::new(&package, id);
+            assert_eq!(query.len(), package.sequence_length(id));
+            for index in 0..query.len() {
+                assert_eq!(query.base(index), package.packed_base_at(id, index));
+            }
+        }
+    }
+
+    #[test]
+    fn seed_entry_encoding_matches_cpp_layout() {
+        for (contig_id, contig_offset, strand) in
+            [(0, 0, 0), (17, 123_456, 1), (0x7fff_ffff, 0x7fff_ffff, 1)]
+        {
+            let encoded = encode_seed_entry(contig_id, contig_offset, strand);
+            assert_eq!(encoded & (1_u64 << 63), 0);
+            assert_eq!(
+                decode_seed_entry(encoded),
+                (contig_id, contig_offset, strand)
+            );
+            assert_ne!((encoded | (1_u64 << 63)) & (1_u64 << 63), 0);
+        }
+    }
+
+    #[test]
+    fn packed_match_words_and_mismatches_match_base_oracle() {
+        let mut package = SequencePackage::new();
+        package.append_string_sequence(b"AACCGGTTAACCGGTTAACCGGTTAACCGGTTAACCGGTT");
+        package.append_string_sequence(b"TTGCA");
+        package.build_index();
+        let (words, start) = package.sequence_words(0);
+        for from in 0..30 {
+            for len in 1..=16.min(40 - from) {
+                for strand in 0..=1 {
+                    let actual = packed_match_word(words, start, from, len, strand);
+                    let mut expected = 0_u32;
+                    for index in 0..len {
+                        let source = if strand == 0 {
+                            from + index
+                        } else {
+                            from + len - 1 - index
+                        };
+                        let mut base = package.packed_base_at(0, source);
+                        if strand != 0 {
+                            base = 3 - base;
+                        }
+                        expected = (expected << 2) | u32::from(base);
+                    }
+                    expected <<= 2 * (16 - len);
+                    assert_eq!(actual, expected, "from={from} len={len} strand={strand}");
+                }
+            }
+        }
+        for left in 0..64_u32 {
+            let left = left.wrapping_mul(0x9e37_79b1);
+            let right = left.rotate_left(7) ^ 0xa5a5_5a5a;
+            let expected = (0..16)
+                .filter(|index| ((left >> (index * 2)) ^ (right >> (index * 2))) & 3 != 0)
+                .count() as i32;
+            assert_eq!(packed_mismatch(left, right), expected);
+        }
+    }
+
+    #[test]
+    fn local_range_is_capped_at_650() {
+        let paired = SequenceLib {
+            begin: 0,
+            end: 2,
+            max_length: 1000,
+            is_paired: true,
+            description: String::new(),
+        };
+        assert_eq!(
+            local_range(
+                &paired,
+                InsertSize {
+                    mean: 2000.0,
+                    sd: 100.0,
+                }
+            ),
+            650
+        );
+        let unpaired = SequenceLib {
+            is_paired: false,
+            ..paired
+        };
+        assert_eq!(
+            local_range(&unpaired, InsertSize { mean: 0.0, sd: 0.0 }),
+            650
+        );
+    }
 }

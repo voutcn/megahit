@@ -30,6 +30,23 @@ cmake --build release --target simple_test --parallel 1
 
 LLVM 23.1.6 and libomp are expected under `/opt/homebrew/opt`. The complete source and build provenance is recorded for each run set.
 
+## Native Rust acceptance
+
+The Rust driver and core are independent native binaries. Build and run the three-repetition acceptance benchmark from the repository root:
+
+```bash
+python3 benchmark/rust_benchmark.py build
+python3 benchmark/rust_benchmark.py execute --run-set NAME
+python3 benchmark/rust_benchmark.py verify --run-set NAME
+MEGAHIT_RUST_RUN_SET=NAME cargo test --manifest-path rust/Cargo.toml \
+  --test end_to_end real_datasets_match_accepted_cpp_baseline_and_speed_gate \
+  -- --ignored --exact
+```
+
+`build` uses the locked Cargo graph, release `opt-level=3`, thin LTO, one code-generation unit, and `RUSTFLAGS="-C target-cpu=native"`. `execute` rebuilds with the same flags, verifies prepared input and binary provenance, creates three fresh run directories per dataset, and measures wall time and peak RSS with `/usr/bin/time -l`. It uses 24 threads for E. coli, 32 for yeast, 64 GiB with `--mem-flag 2`, and the same fixed environment and QUAST Docker image as the C++ baseline.
+
+The verifier requires every fresh final FASTA and QUAST TSV to be byte-identical to `m3-native-e234225`, and requires the median Rust/C++ wall-time ratio to be at most 1.00 for each dataset. Every retained intermediate file is compared with the corresponding C++ run: stable files must match byte-for-byte, while `.local.fa` and `.bubble_seq.fa` must match as decoded record multisets. `REPORT.md`, `summary.json`, and `verification.json` record hashes, per-run timing and RSS distributions, ratios, build flags, and intermediate comparisons. Run directories and scratch directories are deliberately rejected when nonempty.
+
 ## Commands
 
 Run from the repository root:

@@ -12,6 +12,97 @@ from pathlib import Path
 from unittest import mock
 
 from benchmark import benchmark as bh
+from benchmark import rust_benchmark as rb
+
+
+class RustBaselineInputTests(unittest.TestCase):
+    def test_compressed_and_decompressed_reference_hashes_use_file_record_shape(self):
+        datasets = {
+            "sample": {
+                "reads": {
+                    "forward": {"sha256": "forward"},
+                    "reverse": {"sha256": "reverse"},
+                },
+                "reference": {
+                    "path": "reference.fa.gz",
+                    "sha256": "compressed",
+                    "decompressed": {
+                        "path": "reference.fa",
+                        "sha256": "decompressed",
+                    },
+                },
+            }
+        }
+        prepared = {"manifest_sha256": "manifest", "datasets": datasets}
+        baseline = {
+            "run_set": rb.BASELINE_RUN_SET,
+            "inputs": {
+                "manifest_sha256": "manifest",
+                "datasets": json.loads(json.dumps(datasets)),
+            },
+        }
+        rb.validate_baseline_inputs(prepared, baseline)
+        baseline["inputs"]["datasets"]["sample"]["reference"]["decompressed"][
+            "sha256"
+        ] = "wrong"
+        with self.assertRaisesRegex(ValueError, "sample.*references differ"):
+            rb.validate_baseline_inputs(prepared, baseline)
+
+
+class RustAcceptanceTests(unittest.TestCase):
+    def test_speed_failure_preserves_both_dataset_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline_dir = root / "baseline"
+            results_dir = root / "results"
+            run_root = results_dir / "case"
+            datasets = {"ecoli": {}, "yeast": {}}
+            baseline = {"datasets": {}}
+            for name, ratio in (("ecoli", 2.0), ("yeast", 0.5)):
+                final = b">k1\nACGT\n"
+                quast = b"metric\tvalue\ncontigs\t1\n"
+                expected = {
+                    "accession": name,
+                    "selected_threads": 32,
+                    "final_sha256": hashlib.sha256(final).hexdigest(),
+                    "quast_sha256": hashlib.sha256(quast).hexdigest(),
+                }
+                baseline["datasets"][name] = expected
+                for group, wall in ((baseline_dir, 1.0), (run_root, ratio)):
+                    for repetition in (1, 2, 3):
+                        run = group / name / f"final-{repetition}"
+                        run.joinpath(
+                            "megahit_out", "intermediate_contigs"
+                        ).mkdir(parents=True)
+                        (run / "final.contigs.fa").write_bytes(final)
+                        (run / "quast").mkdir()
+                        (run / "quast/report.tsv").write_bytes(quast)
+                        (run / "metrics.json").write_text(
+                            json.dumps({"wall_seconds": wall, "max_rss_bytes": 100})
+                        )
+            (baseline_dir / "summary.json").write_text(json.dumps(baseline))
+            provenance = root / "provenance.json"
+            provenance.write_text("{}")
+            with (
+                mock.patch.object(rb, "ROOT", root),
+                mock.patch.object(rb, "BASELINE_DIR", baseline_dir),
+                mock.patch.object(rb, "RESULTS_DIR", results_dir),
+                mock.patch.object(rb, "PROVENANCE_PATH", provenance),
+                mock.patch.object(rb, "load_manifest", return_value=datasets),
+                mock.patch.object(rb, "validate_execution_provenance"),
+                mock.patch.object(rb, "validate_baseline_inputs"),
+            ):
+                with self.assertRaisesRegex(ValueError, "ecoli.*2.000000"):
+                    rb.verify("case")
+            report = json.loads((run_root / "summary.json").read_text())
+            self.assertFalse(report["passed"])
+            self.assertFalse(report["datasets"]["ecoli"]["passed"])
+            self.assertTrue(report["datasets"]["yeast"]["passed"])
+            self.assertEqual(
+                report["datasets"]["yeast"]["median_wall_ratio"], 0.5
+            )
+            self.assertTrue((run_root / "verification.json").is_file())
+            self.assertTrue((run_root / "REPORT.md").is_file())
 
 
 class ChecksumTests(unittest.TestCase):

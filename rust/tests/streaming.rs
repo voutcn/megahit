@@ -1,4 +1,4 @@
-use megahit::sequence::{FastxReader, parse_fastx};
+use megahit::sequence::{FastxReader, FastxRecord, parse_fastx};
 use std::io::{BufReader, Cursor};
 
 #[test]
@@ -22,4 +22,25 @@ fn fastx_reader_streams_records_from_small_bufread_chunks() {
     assert!(reader.next_record().unwrap().is_none());
 
     assert_eq!(parse_fastx(input).unwrap(), vec![first, second, third]);
+}
+
+#[test]
+fn reused_fastx_record_buffers_match_fresh_records() {
+    let input = b">alpha description\r\nACG\r\nTN\r\n@beta comment\nAC\nGT\n+\nII\nII\n>gamma\nA\n";
+    let expected = parse_fastx(input).unwrap();
+    let mut reader = FastxReader::new(Cursor::new(input));
+    let mut record = FastxRecord {
+        name: Vec::new(),
+        comment: Vec::new(),
+        sequence: Vec::new(),
+    };
+    let mut actual = Vec::new();
+    let mut sequence_capacity = 0;
+    while reader.next_record_into(&mut record).unwrap() {
+        assert!(record.sequence.capacity() >= sequence_capacity);
+        sequence_capacity = record.sequence.capacity();
+        actual.push(record.clone());
+    }
+    assert_eq!(actual, expected);
+    assert!(!reader.next_record_into(&mut record).unwrap());
 }

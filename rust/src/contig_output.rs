@@ -1,5 +1,7 @@
 use crate::sdbg::MAX_MULTIPLICITY;
+use crate::seq_to_sdbg::{ParallelActivity, indexed_map};
 use crate::unitig_graph::UnitigGraph;
+use rayon::ThreadPool;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -105,18 +107,52 @@ struct Record {
 pub fn output_contigs(
     graph: &UnitigGraph,
     contig_writer: &mut dyn ContigSink,
+    final_contig_writer: Option<&mut dyn ContigSink>,
+    change_only: bool,
+    min_standalone: u32,
+) -> Result<OutputStats, String> {
+    let threads = std::thread::available_parallelism()
+        .map_err(|error| error.to_string())?
+        .get();
+    let pool = if threads == 1 {
+        None
+    } else {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(|error| error.to_string())?,
+        )
+    };
+    let activity = ParallelActivity::default();
+    output_contigs_with_pool(
+        graph,
+        contig_writer,
+        final_contig_writer,
+        change_only,
+        min_standalone,
+        pool.as_ref(),
+        &activity,
+    )
+}
+
+pub(crate) fn output_contigs_with_pool(
+    graph: &UnitigGraph,
+    contig_writer: &mut dyn ContigSink,
     mut final_contig_writer: Option<&mut dyn ContigSink>,
     change_only: bool,
     min_standalone: u32,
+    pool: Option<&ThreadPool>,
+    activity: &ParallelActivity,
 ) -> Result<OutputStats, String> {
     if change_only && final_contig_writer.is_some() {
         return Err("changed-contig output cannot select standalone output".to_string());
     }
-    let mut stats = OutputStats::default();
-    for first in (0..graph.size()).step_by(OUTPUT_BLOCK_SIZE) {
+    let block_count = graph.size().div_ceil(OUTPUT_BLOCK_SIZE);
+    let standalone_output = final_contig_writer.is_some();
+    let blocks = indexed_map(pool, activity, block_count, |block| {
+        let first = block * OUTPUT_BLOCK_SIZE;
         let last = (first + OUTPUT_BLOCK_SIZE).min(graph.size());
-        stats.blocks += 1;
-        stats.max_block_vertices = stats.max_block_vertices.max(last - first);
         let mut records = Vec::with_capacity(last - first);
         records.resize_with(last - first, Record::default);
         for index in first..last {
@@ -140,7 +176,7 @@ pub fn output_contigs(
                     record.sequence = fold_palindrome(&record.sequence, graph.k(), true)?;
                     record.flag = STANDALONE_FLAG;
                 }
-                if final_contig_writer.is_some() {
+                if standalone_output {
                     if record.sequence.len() < min_standalone as usize {
                         record.destination = Destination::None;
                         continue;
@@ -154,7 +190,7 @@ pub fn output_contigs(
                         record.sequence = fold_palindrome(&record.sequence, graph.k(), false)?;
                     }
                     record.flag = STANDALONE_FLAG;
-                    if final_contig_writer.is_some() {
+                    if standalone_output {
                         if record.sequence.len() < min_standalone as usize {
                             record.destination = Destination::None;
                             continue;
@@ -164,8 +200,18 @@ pub fn output_contigs(
                 }
             }
         }
-        for index in first..last {
-            let record = &records[index - first];
+        Ok(records)
+    })?;
+    let mut stats = OutputStats {
+        blocks: block_count,
+        max_block_vertices: OUTPUT_BLOCK_SIZE.min(graph.size()),
+        ..OutputStats::default()
+    };
+    for (block, records) in blocks.into_iter().enumerate() {
+        let first = block * OUTPUT_BLOCK_SIZE;
+        let last = (first + OUTPUT_BLOCK_SIZE).min(graph.size());
+        for (offset, record) in records.iter().enumerate() {
+            let index = first + offset;
             match record.destination {
                 Destination::None => {}
                 Destination::Contig => {
@@ -190,6 +236,7 @@ pub fn output_contigs(
                 }
             }
         }
+        debug_assert_eq!(last - first, records.len());
     }
     Ok(stats)
 }

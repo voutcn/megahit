@@ -1,9 +1,10 @@
 use megahit::contig_output::output_contigs;
+use megahit::pruning::{remove_sdbg_tips, remove_sdbg_tips_with_pool};
 use megahit::read_lib::SequenceLibCollection;
 use megahit::read_to_sdbg::{Read2SdbgOptions, run as run_read2sdbg};
 use megahit::sdbg::Sdbg;
 use megahit::sequence::parse_fastx;
-use megahit::unitig_graph::{UnitigGraph, validate_vertex_count};
+use megahit::unitig_graph::{AdapterList, UnitigGraph, VertexAdapter, validate_vertex_count};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -337,6 +338,35 @@ fn assemble_no_local_short_standalone_filter_matches_cpp() {
 }
 
 #[test]
+fn parallel_sdbg_tip_pruning_matches_serial_oracle() {
+    let temp = TempDir::new();
+    let toy = temp.path("toy-tips");
+    write_sdbg(&toy, TOY_RECORDS, TOY_DATA);
+    let branch = temp.path("branch-tips");
+    let library = temp.path("branch-tips-library");
+    build_graph(&library, &branch, &branch_reads(), 9);
+    for graph in [toy, branch] {
+        let mut serial = Sdbg::load_from_file(&graph).unwrap();
+        let mut parallel = Sdbg::load_from_file(&graph).unwrap();
+        let expected = remove_sdbg_tips(&mut serial, 18);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let actual = remove_sdbg_tips_with_pool(&mut parallel, 18, Some(&pool)).unwrap();
+        assert_eq!(actual, expected);
+        for edge in 0..serial.size() {
+            assert_eq!(
+                parallel.is_valid_edge(edge),
+                serial.is_valid_edge(edge),
+                "edge={edge} graph={}",
+                graph.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn assemble_default_sdbg_tip_pruning_matches_cpp() {
     let temp = TempDir::new();
     let graph = temp.path("toy");
@@ -551,6 +581,54 @@ fn assemble_k255_matches_cpp() {
     assert_success(&result);
     assert_file(&output, ".contigs.fa", "");
     assert_file(&output, ".final.contigs.fa", K255_CONTIG);
+}
+
+#[test]
+fn neighbor_queries_do_not_allocate() {
+    const CHILD: &str = "MEGAHIT_ASSEMBLY_NEIGHBOR_ALLOCATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "neighbor_queries_do_not_allocate",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    let temp = TempDir::new();
+    let library = temp.path("neighbor-library");
+    let graph_prefix = temp.path("neighbor-graph");
+    build_graph(&library, &graph_prefix, &branch_reads(), 9);
+    let graph = UnitigGraph::new(Sdbg::load_from_file(&graph_prefix).unwrap()).unwrap();
+    let adapter = (0..graph.size())
+        .flat_map(|id| {
+            [
+                graph.make_vertex_adapter(id, 0),
+                graph.make_vertex_adapter(id, 1),
+            ]
+        })
+        .find(|&adapter| {
+            !graph.next_adapters(adapter).unwrap().is_empty()
+                && !graph.previous_adapters(adapter).unwrap().is_empty()
+        })
+        .expect("a vertex with both incoming and outgoing neighbors");
+
+    assert_eq!(
+        size_of::<AdapterList>(),
+        size_of::<[VertexAdapter; 4]>() + size_of::<usize>()
+    );
+    assert!(!std::mem::needs_drop::<AdapterList>());
+    for _ in 0..128 {
+        assert!(!graph.next_adapters(adapter).unwrap().is_empty());
+        assert!(!graph.previous_adapters(adapter).unwrap().is_empty());
+    }
 }
 
 #[test]

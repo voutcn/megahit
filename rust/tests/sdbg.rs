@@ -1,4 +1,7 @@
+use megahit::kmer_counter::{KmerCounterOptions, count};
+use megahit::rank_select::PackedRankSelect;
 use megahit::read_lib::SequenceLibCollection;
+use megahit::read_to_sdbg::{Read2SdbgOptions, run as run_read2sdbg};
 use megahit::sdbg::{
     MAX_MULTIPLICITY, MAX_SMALL_MUL, NULL_ID, SMALL_MUL_SENTINEL, Sdbg, SdbgBucketRecord, SdbgItem,
     SdbgMeta,
@@ -132,6 +135,7 @@ const MIXED_SDBG_DATA: &str = "21ff2c01000050fa10ff2c0114ff2c0124ff2c0103000ea51
 const NORMAL_EDGES: &str = "5150d4ba020010c045ad6bb202001005ebebf2af020040a11414b5ae020000704151eb9a020000472f00148f0300902c0545ad6b0200001c0b00c563030020cbff07c759030000ebb2bc00500300a06bbc00503c030060b2eb9a2c2f0300405151eb9a2c0200404150d4ba260200c05136acff1f0200d05aacff1f1c02005036ffc171160300c0fa07c759140300e0ff2c2f00140300e09aba26cb0b030050d40debff070200b096aec9f202030010b56bb2bc00030040ad9a2c2f00030050eb26cb0b000300d0ba5914babe020000c7ad6bb2bc020000451685aeaf0200c071afcbbfa6020080aebe2eff9a020010ba0240f1980200c0f2c0e4a77102009006fabafc6b020050e800148f690200202f4c7e1a67020060000939ff5b0200906c00c5635a0200c00b004741510200505914babe2e0200c059";
 const NORMAL_CANDIDATES: &str = "6400000042ceff96c11c265b16caf6600240f198b5aec9f2057014140000009564000000ebe8f2af709c45a1d9b0fe7f3a646c6b1a67c8bc69004c7e000000f8";
 const LARGE_EDGES: &str = "2c0150d42c01d4ba2c0114ba2c0114b52c0145ad2c0145a12c01709c2c01c1712c01ad6b2c011c672c0141512c0100502c019c452c0105452c0102402c012c2f2c019a2c2c01ba262c0171162c0159142c01cb0b2c01f2022c01bc002c012f002c010b00";
+const K31_EDGES: &str = "ad6bb2bc011c054502000000ebebf2af709c45a102000000fabafcab1c6751e802000000afcbbfaa711685ae02000000ebf2afaa9c45a1eb020000004151eb9a5555004702000000cbbfaa6a1685aeaf02000000b2bc00500545ad6b02000000c9f202401414b5ae02000000eb9a2c2f004741510200000051eb9a2c550047410200000050d4ba265515c05102000000ba26cb0bc05150d402000000aec9f202701414b5020000006bb2bc001c0545ad020000009a2c2f00474151eb0200000026cb0b005150d4ba02000000";
 const K255_EDGES: &str = "3913edd3f97748b05b991e18c96a3bb0521b520007869a15d2e42215b99752c115e9862a3e712858df8b6e6634cc8da1a348acd726eee68b8b4cb9f02456a28301000000756ae7cd91ce1d3d644467f0c5de351d8dcce328461d08b5d7b243666d94abda7a29915777e478bc596d2fab7a1b7aab13569cff4b991af1de2290db843b93f101000000e3199cca13edd3417748b039991e18f96a3bb05b1b5200c9869a1552e42215079752c1d2e9862ab9712858158b6e663ecc8da1df48acd734eee68ba34cb9f026010000001d349ec19b33d13e917f8704bb95e98190acb60321b521057160a8592c4d2e52927b291555916ea8e6138782fabde8664dc3dc18388ac47a6fe26ebeb8c8940b01000000f97748b05b991e18c96a3bb0521b520007869a15d2e42215b99752c115e9862a3e712858df8b6e6634cc8da1a348acd726eee68b8b4cb9f02456a283e476db8c0100000077f4d4a99dc1473ad77490118fa3147b20d436320e991975ae6a5fcb445eb551e3f1eaa5bdacde91e8ad66b571feeb6d6ac44f58406e2f654cc67b8bf8e210ee01000000349ec1a933d13e1d7f87049b95e98191acb603bbb521059060a859214d2e52717b29152c916ea89213878255bde866e6c3dc18fa8ac47a4de26ebe38c8940b6f010000004467f091de351d64cce328c51d08b58db243664694abdad72991576de478bc7a6d2fab771b7aab59569cff7a991af1132290db4b3b93f1de34be38843c5cc99b01000000b44f078d21c1e64c7a60e4dfedc06e65480124ab6a56486d8b541c184a054b931baae45ea16055a4ba99f9c437867e2fb15ed3309b2f8e22e5c29bb8890e2e3201000000a776de8ce9dcd1534674061fec5dd341c83c8e52d48150db2d3b646646b9aa7d971279d5478ec7abd5f6b27ab7a1b79a61c5f9af94a9113f2d02b9bdb83319ef010000009d37638877f4d4a99dc1473ad77490118fa3147b20d436320e991975ae6a5fcb445eb551e3f1eaa5bdacde91e8ad66b571feeb6d6ac44f58406e2f654cc67b8b01000000338618794f9dda797ca473470719d1194ab1774d6d23f33899510742f6b5ec90551be5aaaf5e4ae4ea1d391e6a56dbcbbfde86defc8415e7f652a646bcb708e401000000fb74d078126cce440746fe1d0eec56a61440b2da6685d48648c581a154b034b9a14aeea50a5645ba9b994f1c63e8f7a2eb350d73f9e228122ebc89bbe8e0225301000000c1473a777490119da3147bd7d436328f991975206a5fcb0e5eb551aef1eaa544acde91e3ad66b5bdfeeb6de8c44f58716e2f656ac67b8b40e210ee4c256fd2f801000000ce1d3d754467f091de351d64cce328c51d08b58db243664694abdad72991576de478bc7a6d2fab771b7aab59569cff7a991af1132290db4b3b93f1de34be388401000000ce44fb74fe1d126c56a60746b2da0eecd486144081a1668534b948c5eea554b045baa14a4f1c0a56f7a29b990d7363e82812eb3589bbf9e222532ebc8995e8e001000000fe1d126c56a60746b2da0eecd486144081a1668534b948c5eea554b045baa14a4f1c0a56f7a29b990d7363e82812eb3589bbf9e222532ebc8995e8e0b9dd362301000000e9dcd1534674061fec5dd341c83c8e52d48150db2d3b646646b9aa7d971279d5478ec7abd5f6b27ab7a1b79a61c5f9af94a9113f2d02b9bdb83319ef49e38b4301000000e64cb44fe4df21c16e657a6024abedc0486d48011c186a564b938b54e45e4a0555a41baaf9c4a1607e2fba99d33037868e22b15e9bb89b2f2e32e5c29258890e01000000a473474f19d1197cb1774d0723f3384a5107426db5ec90991be5aaf65e4ae4551d391eaf56dbcbeade86de6a8415e7bf52a646fcb708e4f6e1ce64bc268d2f0e0100000021c1e64c7a60e4dfedc06e65480124ab6a56486d8b541c184a054b931baae45ea16055a4ba99f9c437867e2fb15ed3309b2f8e22e5c29bb8890e2e326d33925801000000119dc1477bd77490328fa3147520d436cb0e991951ae6a5fa5445eb591e3f1eab5bdacde6de8ad665871feeb656ac44f8b406e2fee4cc67bd2f8e210f170256f010000007ca473470719d1194ab1774d6d23f33899510742f6b5ec90551be5aaaf5e4ae4ea1d391e6a56dbcbbfde86defc8415e7f652a646bcb708e40ee1ce64f2268d2f01000000de8c2146d153a776061fe9dcd34146748e52ec5d50dbc83c6466d481aa7d2d3b79d546b9c7ab9712b27a478eb79ad5f6f9afb7a1113f61c5b9bd94a919ef2d0201000000126cce440746fe1d0eec56a61440b2da6685d48648c581a154b034b9a14aeea50a5645ba9b994f1c63e8f7a2eb350d73f9e228122ebc89bbe8e02253362389950100000013edd3417748b039991e18f96a3bb05b1b5200c9869a1552e42215079752c1d2e9862ab9712858158b6e663ecc8da1df48acd734eee68ba34cb9f02656a2838b010000009b33d13e917f8704bb95e98190acb60321b521057160a8592c4d2e52927b291555916ea8e6138782fabde8664dc3dc18388ac47a6fe26ebeb8c8940b4862253a010000009ec1a93cd13e1d3487049b33e981917fb603bb95210590aca85921b52e52716029152c4d6ea8927b87825591e866e613dc18fabdc47a4dc36ebe388a940b6fe2010000009dc1473ad77490118fa3147b20d436320e991975ae6a5fcb445eb551e3f1eaa5bdacde91e8ad66b571feeb6d6ac44f58406e2f654cc67b8bf8e210ee70256fd2010000007748b039991e18f96a3bb05b1b5200c9869a1552e42215079752c1d2e9862ab9712858158b6e663ecc8da1df48acd734eee68ba34cb9f02656a2838b76db8c2401000000d4a99d37473a77f490119dc1147bd77436328fa3197520d45fcb0e99b551ae6aeaa5445ede91e3f166b5bdaceb6de8ad4f5871fe2f656ac47b8b406e10ee4cc601000000d13e1d3487049b33e981917fb603bb95210590aca85921b52e52716029152c4d6ea8927b87825591e866e613dc18fabdc47a4dc36ebe388a940b6fe2253ab8c8010000009dda7933a473474f19d1197cb1774d0723f3384a5107426db5ec90991be5aaf65e4ae4551d391eaf56dbcbeade86de6a8415e7bf52a646fcb708e4f6e1ce64bc010000008d67702a4cb44f07df21c1e6657a60e4abedc06e6d480124186a5648938b541c5e4a054ba41baae4c4a160552fba99f93037867e22b15ed3b89b2f8e32e5c29b0100000076de8c21dcd153a774061fe95dd341463c8e52ec8150dbc83b6466d4b9aa7d2d1279d5468ec7ab97f6b27a47a1b79ad5c5f9afb7a9113f6102b9bd943319ef2d010000004674061fec5dd341c83c8e52d48150db2d3b646646b9aa7d971279d5478ec7abd5f6b27ab7a1b79a61c5f9af94a9113f2d02b9bdb83319ef49e38b43c7c395bc01000000f091ce1d1d64446728c5de35b58dcce366461d08dad7b243576d94abbc7a2991ab77e478ab596d2fff7a1b7af113569cdb4b991af1de229038843b93c99b34be0100000033d13e1d7f87049b95e98191acb603bbb521059060a859214d2e52717b29152c916ea89213878255bde866e6c3dc18fa8ac47a4de26ebe38c8940b6f62253ab801000000d341e319b03913ed18f97748b05b991e00c96a3b15521b521507869ac1d2e4222ab997525815e986663e7128a1df8b6ed734cc8d8ba348acf026eee6838b4cb90100000079338618474f9dda197ca4734d0719d1384ab177426d23f390995107aaf6b5ece4551be51eaf5e4acbea1d39de6a56dbe7bfde8646fc8415e4f652a664bcb7080100000048b039131e18f9773bb05b995200c96a9a15521b2215078652c1d2e4862ab997285815e96e663e718da1df8bacd734cce68ba348b9f026eea2838b4cdb8c24560100000067702a0fb44f078d21c1e64c7a60e4dfedc06e65480124ab6a56486d8b541c184a054b931baae45ea16055a4ba99f9c437867e2fb15ed3309b2f8e22e5c29bb8010000004cb44f07df21c1e6657a60e4abedc06e6d480124186a5648938b541c5e4a054ba41baae4c4a160552fba99f93037867e22b15ed3b89b2f8e32e5c29b58890e2e0100000074d078066cce44fb46fe1d12ec56a60740b2da0e85d48614c581a166b034b9484aeea5545645baa1994f1c0ae8f7a29b350d7363e22812ebbc89bbf9e022532e01000000917f8704bb95e98190acb60321b521057160a8592c4d2e52927b291555916ea8e6138782fabde8664dc3dc18388ac47a6fe26ebeb8c8940b4862253a486eb7cd01000000";
 
 static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -665,6 +669,53 @@ fn fasta_records(path: &str) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn count_differential_offsets_are_bounded_and_deterministic() {
+    let temp = TempDir::new();
+    let fasta = temp.path("differential.fa");
+    fs::write(
+        &fasta,
+        b">r0\nAACCGGTTACGTAACCGGTT\n>r1\nAACCGGTTACGTAACCGGTT\n",
+    )
+    .unwrap();
+    let config = temp.path("differential.lib");
+    fs::write(&config, format!("test\nse {}\n", fasta.display())).unwrap();
+    let library = temp.path("differential-library");
+    SequenceLibCollection::build(&config, &library).unwrap();
+    let first = temp.path("differential-first");
+    let second = temp.path("differential-second");
+    let make_options = |output_prefix| KmerCounterOptions {
+        k: 9,
+        solid_threshold: 2,
+        host_mem: 64.0,
+        n_threads: 4,
+        read_lib_file: library.clone(),
+        output_prefix,
+        mem_flag: 0,
+    };
+    let first_stats = count(&make_options(first.clone())).unwrap();
+    let second_stats = count(&make_options(second.clone())).unwrap();
+    assert!(first_stats.lv1_iterations > 1);
+    assert!(first_stats.differential_offsets > 0);
+    assert_eq!(first_stats.temp_files_remaining, 0);
+    assert_eq!(first_stats, second_stats);
+    for suffix in [
+        ".edges.0",
+        ".edges.1",
+        ".edges.2",
+        ".edges.3",
+        ".edges.info",
+        ".cand",
+        ".counting",
+    ] {
+        assert_eq!(
+            fs::read(suffixed(&first, suffix)).unwrap(),
+            fs::read(suffixed(&second, suffix)).unwrap(),
+            "{suffix}"
+        );
+    }
+}
+
+#[test]
 fn count_matches_cpp_normal_and_empty_fixtures() {
     let first = fasta_records(concat!(env!("CARGO_MANIFEST_DIR"), "/../test_data/r3_1.fa"));
     let second = fasta_records(concat!(env!("CARGO_MANIFEST_DIR"), "/../test_data/r3_2.fa"));
@@ -721,6 +772,24 @@ fn count_matches_cpp_large_and_saturated_multiplicities() {
 }
 
 #[test]
+fn count_matches_cpp_u64_boundary_k31() {
+    let source =
+        fasta_records(concat!(env!("CARGO_MANIFEST_DIR"), "/../test_data/r4.fa"))[0][..48].to_vec();
+    assert_count_fixture(
+        "k31",
+        &[source.clone(), source],
+        31,
+        2,
+        3,
+        K31_EDGES,
+        "",
+        &[(2, 17)],
+        0,
+        2,
+    );
+}
+
+#[test]
 fn count_matches_cpp_k255_fixture() {
     let source = fasta_records(concat!(env!("CARGO_MANIFEST_DIR"), "/../test_data/loop.fa"))[0]
         [..300]
@@ -737,4 +806,211 @@ fn count_matches_cpp_k255_fixture() {
         0,
         1,
     );
+}
+
+fn expanded_positions(values: &[u8], c: u8) -> Vec<u64> {
+    values
+        .iter()
+        .enumerate()
+        .filter(|&(_, &value)| value == c)
+        .map(|(index, _)| index as u64)
+        .collect()
+}
+
+fn expanded_rank(positions: &[u64], position: i64) -> i64 {
+    if position < 0 {
+        return 0;
+    }
+    positions.partition_point(|&value| value <= position as u64) as i64
+}
+
+fn expanded_select(positions: &[u64], ranking: i64) -> u64 {
+    if ranking < 0 {
+        return u64::MAX;
+    }
+    positions.get(ranking as usize).copied().unwrap_or(u64::MAX)
+}
+
+fn check_packed_rns<const BASE: usize, const ALPHABET: usize>(values: &[u8]) {
+    let bases_per_word = 64 / BASE;
+    let mut words = vec![0_u64; values.len().div_ceil(bases_per_word)];
+    for (index, &value) in values.iter().enumerate() {
+        words[index / bases_per_word] |= u64::from(value) << (index % bases_per_word * BASE);
+    }
+    let packed = PackedRankSelect::<BASE, ALPHABET>::new(words, values.len());
+    let small = values.len() <= 2048;
+    for c in 0..ALPHABET as u8 {
+        let positions = expanded_positions(values, c);
+        let mut rank_positions = (0..=values.len() + 1).collect::<Vec<_>>();
+        if !small {
+            rank_positions = (0..=values.len()).step_by(97).collect();
+            rank_positions.extend([
+                0,
+                1,
+                63,
+                64,
+                65,
+                1023,
+                1024,
+                1025,
+                65535,
+                65536,
+                65537,
+                values.len(),
+            ]);
+        }
+        for position in rank_positions {
+            assert_eq!(
+                packed.rank(c, position as i64),
+                expanded_rank(&positions, position as i64),
+                "base={BASE} c={c} position={position}"
+            );
+        }
+        assert_eq!(packed.rank(c, -1), 0);
+        assert_eq!(packed.rank(c, -2), 0);
+        let mut rankings = (0..=positions.len() + 1).collect::<Vec<_>>();
+        if !small {
+            rankings = (0..=positions.len()).step_by(101).collect();
+            rankings.extend([
+                0,
+                1,
+                positions.len().saturating_sub(1),
+                positions.len(),
+                positions.len() + 1,
+            ]);
+        }
+        for ranking in rankings {
+            assert_eq!(
+                packed.select(c, ranking as i64),
+                expanded_select(&positions, ranking as i64),
+                "base={BASE} c={c} ranking={ranking}"
+            );
+        }
+        assert_eq!(packed.select(c, -1), u64::MAX);
+        assert_eq!(packed.select(c, -2), u64::MAX);
+    }
+}
+
+#[test]
+fn packed_rns_boundaries_match_expanded_oracle() {
+    for len in [0, 1, 2, 63, 64, 65, 1023, 1024, 1025, 65535, 65536, 65537] {
+        let bits = (0..len)
+            .map(|index| (index % 3 == 0) as u8)
+            .collect::<Vec<_>>();
+        check_packed_rns::<1, 2>(&bits);
+        let w = (0..len).map(|index| (index % 9) as u8).collect::<Vec<_>>();
+        check_packed_rns::<4, 9>(&w);
+    }
+}
+
+#[test]
+fn packed_rns_random_inputs_match_expanded_oracle() {
+    let mut state = 0x4d59_5df4_d0f3_3173_u64;
+    for len in [7, 61, 65, 511, 1025, 4097, 65537, 70001] {
+        let bits = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 1) as u8
+            })
+            .collect::<Vec<_>>();
+        check_packed_rns::<1, 2>(&bits);
+        let w = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % 9) as u8
+            })
+            .collect::<Vec<_>>();
+        check_packed_rns::<4, 9>(&w);
+    }
+}
+
+#[test]
+fn packed_rns_unaligned_tail_matches_expanded_oracle() {
+    for len in [1031, 1089, 1500, 2047] {
+        let bits = (0..len)
+            .map(|index| (index % 3 == 0) as u8)
+            .collect::<Vec<_>>();
+        check_packed_rns::<1, 2>(&bits);
+        let w = (0..len).map(|index| (index % 9) as u8).collect::<Vec<_>>();
+        check_packed_rns::<4, 9>(&w);
+    }
+}
+
+#[test]
+fn u32_edge_index_boundaries() {
+    assert!(Sdbg::supports_u32_edge_index(0));
+    assert!(Sdbg::supports_u32_edge_index(u32::MAX as u64 - 2));
+    assert!(!Sdbg::supports_u32_edge_index(u32::MAX as u64 - 1));
+    assert!(!Sdbg::supports_u32_edge_index(u32::MAX as u64));
+}
+
+#[test]
+fn packed_sdbg_navigation_boundaries() {
+    let mut state = 0x4d59_5df4_d0f3_3173_u64;
+    let read = (0..300)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            b"ACGT"[(state >> 62) as usize]
+        })
+        .collect::<Vec<_>>();
+    for k in [1, 3, 5, 7, 21, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255] {
+        let temp = TempDir::new();
+        let prefix = temp.path("graph");
+        if let Some((left_bucket, right_bucket, data)) = match k {
+            1 => Some((16384, 32768, "12011301")),
+            3 => Some((0, 64512, "11011401")),
+            5 => Some((21824, 43648, "12011301")),
+            7 => Some((21844, 43688, "12011301")),
+            _ => None,
+        } {
+            let records = format!("{left_bucket} 0 0 1 0 0\n{right_bucket} 0 2 1 0 0");
+            write_sdbg(&prefix, k, &records, data);
+        } else {
+            let library = temp.path("library");
+            let fasta = temp.path("reads.fa");
+            let config = temp.path("reads.lib");
+            let mut input = Vec::new();
+            for index in 0..4 {
+                writeln!(input, ">read{index}").unwrap();
+                input.extend_from_slice(&read);
+                input.push(b'\n');
+            }
+            fs::write(&fasta, input).unwrap();
+            fs::write(&config, format!("test\nse {}\n", fasta.display())).unwrap();
+            SequenceLibCollection::build(&config, &library).unwrap();
+            run_read2sdbg(&Read2SdbgOptions {
+                k,
+                solid_threshold: 1,
+                host_mem: 1_000_000_000.0,
+                n_threads: 1,
+                read_lib_file: library,
+                output_prefix: prefix.clone(),
+                mem_flag: 1,
+                need_mercy: false,
+            })
+            .unwrap();
+        }
+        let graph = Sdbg::load_from_file(&prefix).unwrap();
+        for edge in 0..graph.size() {
+            if !graph.is_valid_edge(edge) {
+                continue;
+            }
+            assert_eq!(graph.get_label(edge).len(), k);
+            if let Some(next) = graph.next_simple_path_edge(edge) {
+                assert_eq!(graph.prev_simple_path_edge(next), Some(edge));
+            }
+            if let Some(previous) = graph.prev_simple_path_edge(edge) {
+                assert_eq!(graph.next_simple_path_edge(previous), Some(edge));
+            }
+            if let Some(reverse) = graph.reverse_complement(edge) {
+                assert_eq!(graph.reverse_complement(reverse), Some(edge));
+            }
+        }
+    }
 }

@@ -327,6 +327,28 @@ fn mapper_and_local_read_collection_match_cpp() {
 }
 
 #[test]
+fn clipped_forward_and_reverse_mapping_coordinates_match_cpp() {
+    let temp = TempDir::new();
+    let (contigs, _library, reads) = combined_fixture(&temp);
+    let mut mapper = HashMapper::default();
+    mapper.load_and_build(&contigs, 100, 31, 8).unwrap();
+    mapper.set_mapping_threshold(75, 0.8);
+    assert_eq!(mapper.try_map(&reads[4], 4), mapping(0, 79, 4, 20, 99, 0));
+    assert_eq!(
+        mapper.try_map(&reverse_complement(&reads[4]), 4),
+        mapping(0, 79, 4, 0, 79, 1)
+    );
+    assert_eq!(
+        mapper.try_map(&reads[17], 17),
+        mapping(110, 199, 17, 0, 89, 0)
+    );
+    assert_eq!(
+        mapper.try_map(&reverse_complement(&reads[17]), 17),
+        mapping(110, 199, 17, 10, 99, 1)
+    );
+}
+
+#[test]
 fn paired_insert_estimation_and_mate_rescue_match_cpp() {
     let temp = TempDir::new();
     let (contigs, library, _contig, reads) = paired_fixture(&temp);

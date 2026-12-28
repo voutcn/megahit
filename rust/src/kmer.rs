@@ -3,12 +3,34 @@ use crate::MAX_K;
 const BASES_PER_WORD: usize = 32;
 const BITS_PER_WORD: usize = 64;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Kmer<const WORDS: usize> {
     data: [u64; WORDS],
 }
 
+impl<const WORDS: usize> Default for Kmer<WORDS> {
+    fn default() -> Self {
+        Self { data: [0; WORDS] }
+    }
+}
+
 impl<const WORDS: usize> Kmer<WORDS> {
+    pub fn from_words(data: [u64; WORDS]) -> Kmer<WORDS> {
+        assert!((1..=8).contains(&WORDS), "Kmer supports one to eight words");
+        Kmer { data }
+    }
+
+    pub fn from_ascii(sequence: &[u8]) -> Kmer<WORDS> {
+        assert!((1..=8).contains(&WORDS), "Kmer supports one to eight words");
+        assert!(!sequence.is_empty() && sequence.len() <= WORDS * BASES_PER_WORD);
+        let mut data = [0_u64; WORDS];
+        for (index, base) in sequence.iter().enumerate() {
+            let shift = (BASES_PER_WORD - 1 - index % BASES_PER_WORD) * 2;
+            data[index / BASES_PER_WORD] |= u64::from(base & 3) << shift;
+        }
+        Kmer { data }
+    }
+
     pub fn from_packed(sequence: &[u64], offset: usize, k: usize) -> Kmer<WORDS> {
         assert_valid_k::<WORDS>(k);
         assert!(
@@ -36,6 +58,20 @@ impl<const WORDS: usize> Kmer<WORDS> {
         }
 
         clean_tail(&mut data, k);
+        Kmer { data }
+    }
+
+    pub fn from_packed_u32(sequence: &[u32], offset: usize, k: usize) -> Kmer<WORDS> {
+        assert_valid_k::<WORDS>(k);
+        assert!(
+            offset + k <= sequence.len() * 16,
+            "packed sequence is shorter than offset + k"
+        );
+        let mut data = [0_u64; WORDS];
+        for (index, word) in data[..k.div_ceil(BASES_PER_WORD)].iter_mut().enumerate() {
+            let len = (k - index * BASES_PER_WORD).min(BASES_PER_WORD);
+            *word = load_packed_u32(sequence, offset + index * BASES_PER_WORD, len);
+        }
         Kmer { data }
     }
 
@@ -115,7 +151,7 @@ impl<const WORDS: usize> Kmer<WORDS> {
 
 fn assert_valid_k<const WORDS: usize>(k: usize) {
     assert!((1..=8).contains(&WORDS), "Kmer supports one to eight words");
-    assert!(k > 0 && k <= MAX_K, "k must be in 1..=255");
+    assert!(k > 0 && k <= MAX_K + 1, "k must be in 1..=256");
     assert!(k <= WORDS * BASES_PER_WORD, "k exceeds Kmer capacity");
 }
 
@@ -125,6 +161,27 @@ fn clean_tail<const WORDS: usize>(data: &mut [u64; WORDS], k: usize) {
         let last = k.div_ceil(BASES_PER_WORD) - 1;
         data[last] = (data[last] >> clean_shift) << clean_shift;
     }
+}
+
+#[inline(always)]
+fn load_packed_u32(sequence: &[u32], offset: usize, len: usize) -> u64 {
+    let source = &sequence[offset / 16..];
+    let bit_offset = 2 * (offset % 16);
+    let total_bits = bit_offset + 2 * len;
+    let mut value = u64::from(source[0]) << 32;
+    if total_bits > 32 {
+        value |= u64::from(source[1]);
+    }
+    if bit_offset != 0 {
+        value <<= bit_offset;
+        if total_bits > 64 {
+            value |= u64::from(source[2]) >> (32 - bit_offset);
+        }
+    }
+    if len < BASES_PER_WORD {
+        value &= u64::MAX << (BITS_PER_WORD - 2 * len);
+    }
+    value
 }
 
 fn reverse_complement_word(word: u64) -> u64 {

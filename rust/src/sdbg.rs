@@ -1,5 +1,7 @@
-use std::array;
-use std::collections::BTreeMap;
+use crate::MAX_K;
+use crate::flat_hash::FlatXxhMap;
+use crate::rank_select::PackedRankSelect;
+use rayon::prelude::*;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -254,7 +256,7 @@ enum Multiplicities {
     Full(Vec<u16>),
     Sparse {
         small: Vec<u8>,
-        large: BTreeMap<u64, u16>,
+        large: FlatXxhMap<u64, u16>,
     },
 }
 
@@ -265,12 +267,93 @@ pub struct Sdbg {
     multiplicities: Multiplicities,
     tip_labels: Vec<u32>,
     valid: Vec<bool>,
-    last_positions: Vec<u64>,
-    tip_positions: Vec<u64>,
-    w_positions: [Vec<u64>; W_ALPHABET_SIZE],
+    last_rank: PackedRankSelect<1, 2>,
+    tip_rank: PackedRankSelect<1, 2, false>,
+    w_rank: PackedRankSelect<4, 9>,
+    backward_cache: Vec<u32>,
     prefix_lookup: Vec<(i64, i64)>,
     f: [i64; ALPHABET_SIZE + 2],
     rank_f: [i64; ALPHABET_SIZE + 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TraversalEntry {
+    next: u64,
+    previous: u64,
+}
+
+pub(crate) struct TraversalCache {
+    entries: Vec<TraversalEntry>,
+}
+
+impl TraversalCache {
+    pub fn next(&self, edge: u64) -> Option<u64> {
+        optional_edge(self.entries[edge as usize].next)
+    }
+
+    pub fn previous(&self, edge: u64) -> Option<u64> {
+        optional_edge(self.entries[edge as usize].previous)
+    }
+}
+
+fn optional_edge(edge: u64) -> Option<u64> {
+    (edge != EDGE_NULL_ID).then_some(edge)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EdgeList {
+    values: [u64; 4],
+    len: usize,
+}
+
+impl EdgeList {
+    fn push(&mut self, edge: u64) {
+        assert!(self.len < 4);
+        self.values[self.len] = edge;
+        self.len += 1;
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl std::ops::Deref for EdgeList {
+    type Target = [u64];
+
+    fn deref(&self) -> &Self::Target {
+        &self.values[..self.len]
+    }
+}
+
+pub(crate) struct EdgeListIter {
+    list: EdgeList,
+    index: usize,
+}
+
+impl Iterator for EdgeListIter {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index == self.list.len {
+            return None;
+        }
+        let edge = self.list.values[self.index];
+        self.index += 1;
+        Some(edge)
+    }
+}
+
+impl IntoIterator for EdgeList {
+    type Item = u64;
+    type IntoIter = EdgeListIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        EdgeListIter {
+            list: self,
+            index: 0,
+        }
+    }
 }
 
 impl Sdbg {
@@ -292,7 +375,7 @@ impl Sdbg {
         } else {
             vec![0; item_count]
         };
-        let mut large_mul = BTreeMap::new();
+        let mut large_mul = FlatXxhMap::new();
         let mut tip_labels = vec![0; meta.words_per_tip_label() as usize * meta.tip_count()];
         let mut loaded_items = 0;
         let mut loaded_tips = 0;
@@ -386,22 +469,31 @@ impl Sdbg {
         tip_labels: Vec<u32>,
     ) -> Self {
         let mut valid = Vec::with_capacity(items.len());
+        let mut last_words = vec![0_u64; items.len().div_ceil(64)];
+        let mut tip_words = vec![0_u64; items.len().div_ceil(64)];
+        let mut w_words = vec![0_u64; items.len().div_ceil(16)];
+        let use_u32_cache = Self::supports_u32_edge_index(items.len() as u64);
         let mut last_positions = Vec::new();
-        let mut tip_positions = Vec::new();
-        let mut w_positions: [Vec<u64>; W_ALPHABET_SIZE] = array::from_fn(|_| Vec::new());
+        let mut w_positions: [Vec<u32>; W_ALPHABET_SIZE] = std::array::from_fn(|_| Vec::new());
         for (index, item) in items.iter().enumerate() {
-            let index = index as u64;
             valid.push(item.tip == 0 && item.w != 0);
             if item.last != 0 {
-                last_positions.push(index);
+                last_words[index / 64] |= 1_u64 << (index % 64);
+                if use_u32_cache {
+                    last_positions.push(index as u32);
+                }
             }
             if item.tip != 0 {
-                tip_positions.push(index);
+                tip_words[index / 64] |= 1_u64 << (index % 64);
             }
-            if (item.w as usize) < W_ALPHABET_SIZE {
-                w_positions[item.w as usize].push(index);
+            w_words[index / 16] |= u64::from(item.w) << (index % 16 * 4);
+            if use_u32_cache {
+                w_positions[item.w as usize].push(index as u32);
             }
         }
+        let last_rank = PackedRankSelect::new(last_words, items.len());
+        let tip_rank = PackedRankSelect::new(tip_words, items.len());
+        let w_rank = PackedRankSelect::new(w_words, items.len());
         let mut prefix_lookup = vec![(0, 0); meta.bucket_count()];
         let mut f = [0_i64; ALPHABET_SIZE + 2];
         f[0] = -1;
@@ -431,9 +523,10 @@ impl Sdbg {
             multiplicities,
             tip_labels,
             valid,
-            last_positions,
-            tip_positions,
-            w_positions,
+            last_rank,
+            tip_rank,
+            w_rank,
+            backward_cache: Vec::new(),
             prefix_lookup,
             f,
             rank_f: [0; ALPHABET_SIZE + 2],
@@ -441,7 +534,46 @@ impl Sdbg {
         for index in 1..graph.rank_f.len() {
             graph.rank_f[index] = graph.rank_last(graph.f[index] - 1);
         }
+        if use_u32_cache {
+            graph.backward_cache = graph.build_backward_cache(&last_positions, &w_positions);
+        }
         graph
+    }
+
+    pub fn supports_u32_edge_index(size: u64) -> bool {
+        size < (u32::MAX - 1) as u64
+    }
+
+    fn build_backward_cache(
+        &self,
+        last_positions: &[u32],
+        w_positions: &[Vec<u32>; W_ALPHABET_SIZE],
+    ) -> Vec<u32> {
+        (0..self.size())
+            .into_par_iter()
+            .map(|edge| {
+                let a = self.last_char_of(edge);
+                if a == 0 || a > ALPHABET_SIZE as u8 {
+                    return u32::MAX;
+                }
+                let position = edge as i64 - 1;
+                let rank = if position < 0 {
+                    0
+                } else {
+                    last_positions.partition_point(|&value| value <= position as u32) as i64
+                };
+                let count = rank - self.rank_f[a as usize];
+                if count < 0 || count >= w_positions[a as usize].len() as i64 {
+                    u32::MAX
+                } else {
+                    w_positions[a as usize][count as usize]
+                }
+            })
+            .collect()
+    }
+
+    pub fn backward_cache_bytes(&self) -> usize {
+        self.backward_cache.capacity() * size_of::<u32>()
     }
 
     pub fn size(&self) -> u64 {
@@ -486,7 +618,7 @@ impl Sdbg {
             Multiplicities::Sparse { small, large } => {
                 let value = small[edge_id as usize];
                 if value == SMALL_MUL_SENTINEL {
-                    large[&edge_id]
+                    *large.get(&edge_id).expect("missing large multiplicity")
                 } else {
                     value as u16
                 }
@@ -497,12 +629,71 @@ impl Sdbg {
     pub(crate) fn free_multiplicity(&mut self) {
         self.multiplicities = Multiplicities::Sparse {
             small: Vec::new(),
-            large: BTreeMap::new(),
+            large: FlatXxhMap::new(),
         };
+    }
+
+    pub(crate) fn build_traversal_cache(&self, n_threads: usize) -> Result<TraversalCache, String> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n_threads.max(1))
+            .build()
+            .map_err(|error| error.to_string())?;
+        self.build_traversal_cache_with_pool(&pool)
+    }
+
+    pub(crate) fn build_traversal_cache_with_pool(
+        &self,
+        pool: &rayon::ThreadPool,
+    ) -> Result<TraversalCache, String> {
+        let (unique_next, unique_previous): (Vec<u64>, Vec<u64>) = pool.install(|| {
+            rayon::join(
+                || {
+                    (0..self.size())
+                        .into_par_iter()
+                        .map(|edge| self.unique_next_edge(edge).unwrap_or(EDGE_NULL_ID))
+                        .collect()
+                },
+                || {
+                    (0..self.size())
+                        .into_par_iter()
+                        .map(|edge| self.unique_prev_edge(edge).unwrap_or(EDGE_NULL_ID))
+                        .collect()
+                },
+            )
+        });
+        let entries: Vec<TraversalEntry> = pool.install(|| {
+            (0..self.size())
+                .into_par_iter()
+                .map(|edge| {
+                    let next = unique_next[edge as usize];
+                    let previous = unique_previous[edge as usize];
+                    TraversalEntry {
+                        next: if next != EDGE_NULL_ID && unique_previous[next as usize] == edge {
+                            next
+                        } else {
+                            EDGE_NULL_ID
+                        },
+                        previous: if previous != EDGE_NULL_ID
+                            && unique_next[previous as usize] == edge
+                        {
+                            previous
+                        } else {
+                            EDGE_NULL_ID
+                        },
+                    }
+                })
+                .collect()
+        });
+        Ok(TraversalCache { entries })
     }
 
     pub fn get_label(&self, edge_id: u64) -> Vec<u8> {
         let mut sequence = vec![0_u8; self.k() as usize];
+        self.get_label_into(edge_id, &mut sequence);
+        sequence
+    }
+
+    fn get_label_into(&self, edge_id: u64, sequence: &mut [u8]) {
         let mut x = edge_id;
         for i in (0..self.k() as usize).rev() {
             if self.is_tip(x) {
@@ -518,7 +709,6 @@ impl Sdbg {
             }
             sequence[i] = base;
         }
-        sequence
     }
 
     pub fn next_simple_path_edge(&self, edge_id: u64) -> Option<u64> {
@@ -535,17 +725,19 @@ impl Sdbg {
         if !self.is_valid_edge(edge_id) {
             return None;
         }
-        let mut sequence = self.get_label(edge_id);
+        let k = self.k() as usize;
+        let mut sequence = [0_u8; MAX_K + 1];
+        self.get_label_into(edge_id, &mut sequence[..k]);
         let mut last = self.get_w(edge_id);
         if last > ALPHABET_SIZE as u8 {
             last -= ALPHABET_SIZE as u8;
         }
-        sequence.push(last);
-        sequence.reverse();
-        for base in &mut sequence {
+        sequence[k] = last;
+        sequence[..=k].reverse();
+        for base in &mut sequence[..=k] {
             *base = ALPHABET_SIZE as u8 + 1 - *base;
         }
-        let mut reverse = self.index_binary_search(&sequence)?;
+        let mut reverse = self.index_binary_search(&sequence[..=k])?;
         loop {
             let label = self.get_w(reverse);
             if label == sequence[self.k() as usize]
@@ -564,20 +756,96 @@ impl Sdbg {
     }
 
     pub(crate) fn unique_next_edge(&self, edge_id: u64) -> Option<u64> {
-        let (degree, edges) = self.outgoing_edges(edge_id);
-        if degree == 1 { Some(edges[0]) } else { None }
+        let (status, edge) = self.unique_next_edge_status(edge_id);
+        if status == 1 { edge } else { None }
+    }
+
+    pub(crate) fn unique_next_edge_status(&self, edge_id: u64) -> (i32, Option<u64>) {
+        if !self.is_valid_edge(edge_id) {
+            return (-1, None);
+        }
+        let mut next = self.forward(edge_id);
+        let mut unique = None;
+        loop {
+            if next == EDGE_NULL_ID {
+                break;
+            }
+            if self.is_valid_edge(next) {
+                if unique.is_some() {
+                    return (2, None);
+                }
+                unique = Some(next);
+            }
+            if next == 0 {
+                break;
+            }
+            next -= 1;
+            if self.is_last_or_tip(next) {
+                break;
+            }
+        }
+        if unique.is_some() {
+            (1, unique)
+        } else {
+            (0, None)
+        }
+    }
+
+    pub(crate) fn outgoing_is_empty(&self, edge_id: u64) -> bool {
+        self.unique_next_edge_status(edge_id).0 == 0
     }
 
     pub(crate) fn unique_prev_edge(&self, edge_id: u64) -> Option<u64> {
-        let (degree, edges) = self.incoming_edges(edge_id);
-        if degree == 1 { Some(edges[0]) } else { None }
+        let (status, edge) = self.unique_prev_edge_status(edge_id);
+        if status == 1 { edge } else { None }
     }
 
-    pub(crate) fn outgoing_edges(&self, edge_id: u64) -> (i32, Vec<u64>) {
+    pub(crate) fn unique_prev_edge_status(&self, edge_id: u64) -> (i32, Option<u64>) {
         if !self.is_valid_edge(edge_id) {
-            return (-1, Vec::new());
+            return (-1, None);
         }
-        let mut edges = Vec::new();
+        let first = self.backward(edge_id);
+        if first == EDGE_NULL_ID {
+            return (0, None);
+        }
+        let c = self.get_w(first);
+        let mut count_ones = usize::from(self.is_last_or_tip(first));
+        let mut unique = if self.is_valid_edge(first) {
+            Some(first)
+        } else {
+            None
+        };
+        let mut y = first + 1;
+        while count_ones < ALPHABET_SIZE + 1 && y < self.size() {
+            count_ones += usize::from(self.is_last_or_tip(y));
+            let current = self.get_w(y);
+            if current == c {
+                break;
+            }
+            if current == c + ALPHABET_SIZE as u8 && self.is_valid_edge(y) {
+                if unique.is_some() {
+                    return (2, None);
+                }
+                unique = Some(y);
+            }
+            y += 1;
+        }
+        if unique.is_some() {
+            (1, unique)
+        } else {
+            (0, None)
+        }
+    }
+
+    pub(crate) fn incoming_is_empty(&self, edge_id: u64) -> bool {
+        self.unique_prev_edge_status(edge_id).0 == 0
+    }
+
+    pub(crate) fn outgoing_edges(&self, edge_id: u64) -> (i32, EdgeList) {
+        if !self.is_valid_edge(edge_id) {
+            return (-1, EdgeList::default());
+        }
+        let mut edges = EdgeList::default();
         let mut next = self.forward(edge_id);
         loop {
             if next == EDGE_NULL_ID {
@@ -597,17 +865,17 @@ impl Sdbg {
         (edges.len() as i32, edges)
     }
 
-    pub(crate) fn incoming_edges(&self, edge_id: u64) -> (i32, Vec<u64>) {
+    pub(crate) fn incoming_edges(&self, edge_id: u64) -> (i32, EdgeList) {
         if !self.is_valid_edge(edge_id) {
-            return (-1, Vec::new());
+            return (-1, EdgeList::default());
         }
         let first = self.backward(edge_id);
         if first == EDGE_NULL_ID {
-            return (0, Vec::new());
+            return (0, EdgeList::default());
         }
         let c = self.get_w(first);
         let mut count_ones = usize::from(self.is_last_or_tip(first));
-        let mut edges = Vec::new();
+        let mut edges = EdgeList::default();
         if self.is_valid_edge(first) {
             edges.push(first);
         }
@@ -626,6 +894,7 @@ impl Sdbg {
         (edges.len() as i32, edges)
     }
 
+    #[inline(always)]
     fn forward(&self, edge_id: u64) -> u64 {
         let mut a = self.get_w(edge_id);
         if a > ALPHABET_SIZE as u8 {
@@ -638,7 +907,11 @@ impl Sdbg {
         self.select_last(self.rank_f[a as usize] + count_a - 1)
     }
 
+    #[inline(always)]
     fn backward(&self, edge_id: u64) -> u64 {
+        if !self.backward_cache.is_empty() {
+            return self.backward_cache[edge_id as usize] as u64;
+        }
         let a = self.last_char_of(edge_id);
         if a == 0 || a > ALPHABET_SIZE as u8 {
             return EDGE_NULL_ID;
@@ -656,34 +929,42 @@ impl Sdbg {
         (ALPHABET_SIZE + 2) as u8
     }
 
+    #[inline(always)]
     fn rank_last(&self, position: i64) -> i64 {
-        rank(&self.last_positions, position)
+        self.last_rank.rank(1, position)
     }
 
+    #[inline(always)]
     fn rank_tip(&self, position: i64) -> i64 {
-        rank(&self.tip_positions, position)
+        self.tip_rank.rank(1, position)
     }
 
+    #[inline(always)]
     fn rank_w(&self, w: u8, position: i64) -> i64 {
-        rank(&self.w_positions[w as usize], position)
+        self.w_rank.rank(w, position)
     }
 
+    #[inline(always)]
     fn select_last(&self, ranking: i64) -> u64 {
-        select(&self.last_positions, ranking)
+        self.last_rank.select(1, ranking)
     }
 
+    #[inline(always)]
     fn select_w(&self, w: u8, ranking: i64) -> u64 {
-        select(&self.w_positions[w as usize], ranking)
+        self.w_rank.select(w, ranking)
     }
 
     fn get_last_index(&self, edge_id: u64) -> u64 {
-        let index = self
-            .last_positions
-            .partition_point(|&position| position < edge_id);
-        self.last_positions
-            .get(index)
-            .copied()
-            .unwrap_or(EDGE_NULL_ID)
+        if edge_id >= self.size() {
+            return EDGE_NULL_ID;
+        }
+        self.select_last(self.rank_last(edge_id as i64 - 1))
+    }
+
+    pub fn rank_select_bytes(&self) -> usize {
+        self.last_rank.allocated_bytes()
+            + self.tip_rank.allocated_bytes()
+            + self.w_rank.allocated_bytes()
     }
 
     fn tip_char(&self, edge_id: u64, offset: usize) -> u8 {
@@ -758,23 +1039,6 @@ impl Sdbg {
         }
         None
     }
-}
-
-fn rank(positions: &[u64], position: i64) -> i64 {
-    if position < 0 {
-        return 0;
-    }
-    positions.partition_point(|&value| value <= position as u64) as i64
-}
-
-fn select(positions: &[u64], ranking: i64) -> u64 {
-    if ranking < 0 {
-        return EDGE_NULL_ID;
-    }
-    positions
-        .get(ranking as usize)
-        .copied()
-        .unwrap_or(EDGE_NULL_ID)
 }
 
 fn reverse_pairs(word: u32) -> u32 {

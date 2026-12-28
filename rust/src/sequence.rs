@@ -72,6 +72,7 @@ pub struct FastxRecord {
 pub struct FastxReader<R> {
     reader: R,
     pending_line: Option<Vec<u8>>,
+    scratch: Vec<u8>,
 }
 
 impl<R: BufRead> FastxReader<R> {
@@ -79,54 +80,67 @@ impl<R: BufRead> FastxReader<R> {
         Self {
             reader,
             pending_line: None,
+            scratch: Vec::new(),
         }
     }
 
     pub fn next_record(&mut self) -> Result<Option<FastxRecord>, String> {
-        let line = loop {
-            let line = match self.pending_line.take() {
-                Some(line) => Some(line),
-                None => read_fastx_line(&mut self.reader)?,
-            };
-            match line {
-                Some(line) if matches!(line.first(), Some(b'>') | Some(b'@')) => break line,
-                Some(_) => continue,
-                None => return Ok(None),
-            }
+        let mut record = FastxRecord {
+            name: Vec::new(),
+            comment: Vec::new(),
+            sequence: Vec::new(),
         };
+        if self.next_record_into(&mut record)? {
+            Ok(Some(record))
+        } else {
+            Ok(None)
+        }
+    }
 
-        let header = &line[1..];
+    pub fn next_record_into(&mut self, record: &mut FastxRecord) -> Result<bool, String> {
+        record.name.clear();
+        record.comment.clear();
+        record.sequence.clear();
+        loop {
+            if let Some(line) = self.pending_line.take() {
+                self.scratch = line;
+            } else if !read_fastx_line_into(&mut self.reader, &mut self.scratch)? {
+                return Ok(false);
+            }
+            if matches!(self.scratch.first(), Some(b'>') | Some(b'@')) {
+                break;
+            }
+        }
+
+        let header = &self.scratch[1..];
         let separator = header.iter().position(|byte| byte.is_ascii_whitespace());
         let (name, comment) = match separator {
             Some(position) => (&header[..position], &header[position + 1..]),
             None => (header, &header[header.len()..]),
         };
-        let mut record = FastxRecord {
-            name: name.to_vec(),
-            comment: comment.to_vec(),
-            sequence: Vec::new(),
-        };
+        record.name.extend_from_slice(name);
+        record.comment.extend_from_slice(comment);
 
         let mut has_quality = false;
-        while let Some(line) = read_fastx_line(&mut self.reader)? {
-            if matches!(line.first(), Some(b'>') | Some(b'@')) {
-                self.pending_line = Some(line);
+        while read_fastx_line_into(&mut self.reader, &mut self.scratch)? {
+            if matches!(self.scratch.first(), Some(b'>') | Some(b'@')) {
+                self.pending_line = Some(std::mem::take(&mut self.scratch));
                 break;
             }
-            if line.first() == Some(&b'+') {
+            if self.scratch.first() == Some(&b'+') {
                 has_quality = true;
                 break;
             }
-            record.sequence.extend_from_slice(&line);
+            record.sequence.extend_from_slice(&self.scratch);
         }
 
         if has_quality {
             let mut quality_len = 0;
             while quality_len < record.sequence.len() {
-                let Some(line) = read_fastx_line(&mut self.reader)? else {
+                if !read_fastx_line_into(&mut self.reader, &mut self.scratch)? {
                     break;
-                };
-                quality_len += line.len();
+                }
+                quality_len += self.scratch.len();
             }
             if quality_len != record.sequence.len() {
                 return Err(format!(
@@ -135,18 +149,18 @@ impl<R: BufRead> FastxReader<R> {
                 ));
             }
         }
-        Ok(Some(record))
+        Ok(true)
     }
 }
 
-fn read_fastx_line<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, String> {
-    let mut line = Vec::new();
+fn read_fastx_line_into<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> Result<bool, String> {
+    line.clear();
     if reader
-        .read_until(b'\n', &mut line)
+        .read_until(b'\n', line)
         .map_err(|error| error.to_string())?
         == 0
     {
-        return Ok(None);
+        return Ok(false);
     }
     if line.last() == Some(&b'\n') {
         line.pop();
@@ -154,7 +168,7 @@ fn read_fastx_line<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, String
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    Ok(Some(line))
+    Ok(true)
 }
 
 pub fn parse_fastx(input: &[u8]) -> Result<Vec<FastxRecord>, String> {

@@ -1,5 +1,5 @@
 use crate::io::{Input, finish_input};
-use crate::sequence::FastxReader;
+use crate::sequence::{FastxReader, FastxRecord};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -72,16 +72,18 @@ impl SequencePackage {
         self.max_len
     }
 
+    #[inline(always)]
     pub fn sequence_length(&self, sequence_id: usize) -> usize {
-        assert!(
+        debug_assert!(
             sequence_id < self.seq_count(),
             "sequence index out of bounds"
         );
         self.start_position(sequence_id + 1) - self.start_position(sequence_id)
     }
 
+    #[inline(always)]
     pub fn sequence_start(&self, sequence_id: usize) -> usize {
-        assert!(
+        debug_assert!(
             sequence_id < self.seq_count(),
             "sequence index out of bounds"
         );
@@ -91,6 +93,38 @@ impl SequencePackage {
     pub fn packed_base_at(&self, sequence_id: usize, index: usize) -> u8 {
         assert!(index < self.sequence_length(sequence_id));
         self.base_at(self.start_position(sequence_id) + index) as u8
+    }
+
+    #[inline(always)]
+    pub fn sequence_words(&self, sequence_id: usize) -> (&[u32], usize) {
+        debug_assert!(
+            sequence_id < self.seq_count(),
+            "sequence index out of bounds"
+        );
+        let start = self.start_position(sequence_id);
+        let end = start + self.sequence_length(sequence_id);
+        let first_word = start / BASES_PER_WORD;
+        let last_word = end.div_ceil(BASES_PER_WORD);
+        (&self.words[first_word..last_word], start % BASES_PER_WORD)
+    }
+
+    #[inline(always)]
+    pub fn sequence_metadata(&self, sequence_id: usize) -> (usize, usize, &[u32], usize) {
+        debug_assert!(
+            sequence_id < self.seq_count(),
+            "sequence index out of bounds"
+        );
+        let start = self.start_position(sequence_id);
+        let end = self.start_position(sequence_id + 1);
+        let length = end - start;
+        let first_word = start / BASES_PER_WORD;
+        let last_word = end.div_ceil(BASES_PER_WORD);
+        (
+            start,
+            length,
+            &self.words[first_word..last_word],
+            start % BASES_PER_WORD,
+        )
     }
 
     pub fn allocated_bytes(&self) -> usize {
@@ -105,9 +139,16 @@ impl SequencePackage {
             return;
         }
         self.update_length(sequence.len());
+        let mut offset = self.packed_len % BASES_PER_WORD;
         for base in sequence {
-            self.push_base(encode_base(*base));
+            if offset == 0 {
+                self.words.push(0);
+            }
+            let shift = 2 * (BASES_PER_WORD - 1 - offset);
+            *self.words.last_mut().unwrap() |= encode_base(*base) << shift;
+            offset = (offset + 1) % BASES_PER_WORD;
         }
+        self.packed_len += sequence.len();
     }
 
     pub fn append_compact_sequence(&mut self, words: &[u32], len: usize) {
@@ -128,20 +169,54 @@ impl SequencePackage {
             "insufficient compact sequence words"
         );
         self.update_length(len);
-        for index in 0..len {
-            let source_index = if reversed { len - index - 1 } else { index };
-            self.push_base(compact_base(words, source_index));
+        if reversed {
+            for index in 0..len {
+                self.push_base(compact_base(words, len - index - 1));
+            }
+            return;
+        }
+        let offset = self.packed_len % BASES_PER_WORD;
+        let final_words = (self.packed_len + len).div_ceil(BASES_PER_WORD);
+        if offset == 0 {
+            self.words
+                .extend_from_slice(&words[..len.div_ceil(BASES_PER_WORD)]);
+        } else {
+            let shift = 2 * offset;
+            for word in words.iter().take(len.div_ceil(BASES_PER_WORD)) {
+                *self.words.last_mut().unwrap() |= word >> shift;
+                if self.words.len() < final_words {
+                    self.words.push(word << (32 - shift));
+                }
+            }
+        }
+        self.packed_len += len;
+        self.words
+            .truncate(self.packed_len.div_ceil(BASES_PER_WORD));
+        if self.packed_len % BASES_PER_WORD != 0 {
+            let clean_shift = 32 - 2 * (self.packed_len % BASES_PER_WORD);
+            let last = self.words.last_mut().unwrap();
+            *last = (*last >> clean_shift) << clean_shift;
         }
     }
 
     pub fn fetch_sequence(&self, sequence_id: usize) -> Vec<u32> {
-        let len = self.sequence_length(sequence_id);
-        let start = self.start_position(sequence_id);
+        let (_, len, words, start_offset) = self.sequence_metadata(sequence_id);
         let mut result = vec![0; len.div_ceil(BASES_PER_WORD)];
-        for index in 0..len {
-            let base = self.base_at(start + index);
-            result[index / BASES_PER_WORD] |=
-                base << (2 * (BASES_PER_WORD - 1 - index % BASES_PER_WORD));
+        if start_offset == 0 {
+            result.copy_from_slice(words);
+        } else {
+            let shift = 2 * start_offset;
+            for (index, word) in result.iter_mut().enumerate() {
+                *word = words[index] << shift;
+                if index + 1 < words.len() {
+                    *word |= words[index + 1] >> (32 - shift);
+                }
+            }
+        }
+        if len % BASES_PER_WORD != 0 {
+            let clean_shift = 32 - 2 * (len % BASES_PER_WORD);
+            let last = result.last_mut().unwrap();
+            *last = (*last >> clean_shift) << clean_shift;
         }
         result
     }
@@ -167,8 +242,9 @@ impl SequencePackage {
         self.pos_to_id.push(self.seq_count());
     }
 
+    #[inline(always)]
     pub fn get_seq_id(&self, full_offset: usize) -> usize {
-        assert!(
+        debug_assert!(
             full_offset < self.base_count(),
             "sequence offset out of bounds"
         );
@@ -176,15 +252,15 @@ impl SequencePackage {
         if full_offset < fixed_bases {
             return full_offset / self.fixed_len;
         }
-        assert!(!self.pos_to_id.is_empty(), "sequence index is not built");
+        debug_assert!(!self.pos_to_id.is_empty(), "sequence index is not built");
         let lookup_entry = (full_offset - fixed_bases) / LOOKUP_STEP;
         let mut left = self.pos_to_id[lookup_entry];
         let mut right = self.pos_to_id[lookup_entry + 1];
         while left < right {
             let middle = (left + right) / 2;
-            if self.start_position(middle) > full_offset {
+            if self.start_positions[middle - self.num_fixed_len] > full_offset {
                 right = middle - 1;
-            } else if self.start_position(middle + 1) <= full_offset {
+            } else if self.start_positions[middle - self.num_fixed_len + 1] <= full_offset {
                 left = middle + 1;
             } else {
                 return middle;
@@ -200,10 +276,24 @@ impl SequencePackage {
             output
                 .write_all(&len.to_le_bytes())
                 .map_err(|error| error.to_string())?;
-            for word in self.fetch_sequence(sequence_id) {
-                output
-                    .write_all(&word.to_le_bytes())
-                    .map_err(|error| error.to_string())?;
+            let (words, offset) = self.sequence_words(sequence_id);
+            if offset == 0 {
+                let tail = self.sequence_length(sequence_id) % BASES_PER_WORD;
+                for (index, word) in words.iter().enumerate() {
+                    let mut word = *word;
+                    if index + 1 == words.len() && tail != 0 {
+                        word &= u32::MAX << (32 - 2 * tail);
+                    }
+                    output
+                        .write_all(&word.to_le_bytes())
+                        .map_err(|error| error.to_string())?;
+                }
+            } else {
+                for word in self.fetch_sequence(sequence_id) {
+                    output
+                        .write_all(&word.to_le_bytes())
+                        .map_err(|error| error.to_string())?;
+                }
             }
         }
         Ok(())
@@ -232,6 +322,7 @@ impl SequencePackage {
         }
     }
 
+    #[inline(always)]
     fn push_base(&mut self, base: u32) {
         let offset = self.packed_len % BASES_PER_WORD;
         if offset == 0 {
@@ -258,14 +349,22 @@ fn compact_base(words: &[u32], index: usize) -> u32 {
     (words[index / BASES_PER_WORD] >> shift) & 3
 }
 
+const DNA_MAP: [u8; 256] = {
+    let mut map = [0_u8; 256];
+    map[b'C' as usize] = 1;
+    map[b'c' as usize] = 1;
+    map[b'G' as usize] = 2;
+    map[b'g' as usize] = 2;
+    map[b'N' as usize] = 2;
+    map[b'n' as usize] = 2;
+    map[b'T' as usize] = 3;
+    map[b't' as usize] = 3;
+    map
+};
+
+#[inline(always)]
 fn encode_base(base: u8) -> u32 {
-    match base {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'G' | b'g' | b'N' | b'n' => 2,
-        b'T' | b't' => 3,
-        _ => 0,
-    }
+    DNA_MAP[base as usize] as u32
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -401,11 +500,13 @@ impl SequenceLibCollection {
         package.reserve_bases(total_bases as usize);
         let file = File::open(suffixed_path(path, ".bin")).map_err(|error| error.to_string())?;
         let mut reader = BufReader::new(file);
+        let mut words = Vec::new();
         loop {
             let Some(len) = read_record_length(&mut reader)? else {
                 break;
             };
-            let mut words = vec![0; (len as usize).div_ceil(BASES_PER_WORD)];
+            words.clear();
+            words.resize((len as usize).div_ceil(BASES_PER_WORD), 0);
             for word in &mut words {
                 let mut bytes = [0; 4];
                 reader
@@ -482,7 +583,12 @@ fn read_single(input: Input, output: &mut dyn Write) -> Result<LibraryStats, Str
 
 fn read_single_records(reader: &mut dyn BufRead, writer: &mut LibraryWriter) -> Result<(), String> {
     let mut reader = FastxReader::new(reader);
-    while let Some(record) = reader.next_record()? {
+    let mut record = FastxRecord {
+        name: Vec::new(),
+        comment: Vec::new(),
+        sequence: Vec::new(),
+    };
+    while reader.next_record_into(&mut record)? {
         writer.append(&record.sequence)?;
     }
     Ok(())
@@ -514,15 +620,24 @@ fn read_paired_records(
 ) -> Result<(), String> {
     let mut first = FastxReader::new(first);
     let mut second = FastxReader::new(second);
+    let mut first_record = FastxRecord {
+        name: Vec::new(),
+        comment: Vec::new(),
+        sequence: Vec::new(),
+    };
+    let mut second_record = FastxRecord {
+        name: Vec::new(),
+        comment: Vec::new(),
+        sequence: Vec::new(),
+    };
     loop {
-        let first_record = first.next_record()?;
-        let second_record = second.next_record()?;
-        match (first_record, second_record) {
-            (Some(first), Some(second)) => {
-                writer.append(&first.sequence)?;
-                writer.append(&second.sequence)?;
-            }
-            _ => return Ok(()),
+        let has_first = first.next_record_into(&mut first_record)?;
+        let has_second = second.next_record_into(&mut second_record)?;
+        if has_first && has_second {
+            writer.append(&first_record.sequence)?;
+            writer.append(&second_record.sequence)?;
+        } else {
+            return Ok(());
         }
     }
 }
