@@ -576,6 +576,38 @@ impl UnitigGraph {
             let mut path = vec![start];
             let mut orientation_filtered = false;
             let mut closed_cycle = false;
+            let mut previous_candidates = Vec::new();
+            loop {
+                previous_candidates.clear();
+                let current = *path.first().unwrap();
+                for previous in sdbg.incoming_edges(current).1 {
+                    if !sdbg.is_valid_edge(previous) {
+                        continue;
+                    }
+                    if path.contains(&previous) {
+                        closed_cycle |= previous == path[0];
+                        continue;
+                    }
+                    let reverse = sdbg.reverse_complement(previous).ok_or_else(|| {
+                        format!("missing k=1 reverse complement for edge {previous}")
+                    })?;
+                    if path.contains(&reverse) {
+                        orientation_filtered = true;
+                        continue;
+                    }
+                    previous_candidates.push(previous);
+                }
+                if previous_candidates.len() != 1 || consumed[previous_candidates[0] as usize] {
+                    break;
+                }
+                let previous = previous_candidates[0];
+                if sdbg.unique_prev_edge(current) != Some(previous)
+                    || sdbg.unique_next_edge(previous) != Some(current)
+                {
+                    break;
+                }
+                path.insert(0, previous);
+            }
             let mut candidates = Vec::new();
             loop {
                 candidates.clear();
@@ -600,7 +632,13 @@ impl UnitigGraph {
                 if candidates.len() != 1 || consumed[candidates[0] as usize] {
                     break;
                 }
-                path.push(candidates[0]);
+                let next = candidates[0];
+                if sdbg.unique_next_edge(current) != Some(next)
+                    || sdbg.unique_prev_edge(next) != Some(current)
+                {
+                    break;
+                }
+                path.push(next);
             }
             let is_looped = closed_cycle && !orientation_filtered && candidates.is_empty();
 
