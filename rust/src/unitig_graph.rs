@@ -122,6 +122,7 @@ struct Vertex {
     to_delete: bool,
     to_disconnect: [bool; 2],
     revision: u64,
+    k1_sequence: Option<String>,
 }
 
 impl Vertex {
@@ -151,7 +152,30 @@ impl Vertex {
             to_delete: false,
             to_disconnect: [false; 2],
             revision: 0,
+            k1_sequence: None,
         }
+    }
+
+    fn new_k1(
+        begin: u64,
+        end: u64,
+        reverse_begin: u64,
+        reverse_end: u64,
+        total_depth: u64,
+        length: u32,
+        sequence: String,
+    ) -> Self {
+        let mut vertex = Self::new(
+            begin,
+            end,
+            reverse_begin,
+            reverse_end,
+            total_depth,
+            length,
+            false,
+        );
+        vertex.k1_sequence = Some(sequence);
+        vertex
     }
 }
 
@@ -368,6 +392,9 @@ impl UnitigGraph {
         pool: Option<&ThreadPool>,
         activity: &ParallelActivity,
     ) -> Result<Self, String> {
+        if sdbg.k() == 1 {
+            return Self::new_k1(sdbg, n_threads, pool);
+        }
         let Some(pool) = pool else {
             return Self::new_serial_with_threads(sdbg, n_threads);
         };
@@ -495,6 +522,103 @@ impl UnitigGraph {
                     length,
                     true,
                 ));
+            }
+        }
+
+        validate_vertex_count(vertices.len())?;
+        sdbg.free_multiplicity();
+        let id_map = vec![NULL_ID; sdbg.size() as usize];
+        let traversal_dirty = vec![false; sdbg.size() as usize];
+        let mut graph = Self {
+            sdbg,
+            vertices,
+            id_map,
+            traversal,
+            traversal_valid: true,
+            traversal_dirty,
+            #[cfg(test)]
+            traversal_builds: 1,
+            #[cfg(test)]
+            live_lookups: AtomicUsize::new(0),
+            n_threads,
+        };
+        for index in 0..graph.vertices.len() {
+            let adapter = graph.make_vertex_adapter(index, 0);
+            let begin = graph.b(adapter) as usize;
+            let reverse_begin = graph.rb(adapter) as usize;
+            graph.id_map[begin] = index;
+            graph.id_map[reverse_begin] = index;
+        }
+        Ok(graph)
+    }
+
+    fn new_k1(mut sdbg: Sdbg, n_threads: usize, pool: Option<&ThreadPool>) -> Result<Self, String> {
+        let traversal = match pool {
+            Some(pool) => sdbg.build_traversal_cache_with_pool(pool)?,
+            None => sdbg.build_traversal_cache(n_threads)?,
+        };
+        let mut consumed = vec![false; sdbg.size() as usize];
+        let mut vertices = Vec::new();
+        while let Some(fallback) =
+            (0..sdbg.size()).find(|&edge| sdbg.is_valid_edge(edge) && !consumed[edge as usize])
+        {
+            let start = (0..sdbg.size())
+                .find(|&edge| {
+                    if !sdbg.is_valid_edge(edge) || consumed[edge as usize] {
+                        return false;
+                    }
+                    !sdbg.incoming_edges(edge).1.into_iter().any(|previous| {
+                        sdbg.is_valid_edge(previous) && !consumed[previous as usize]
+                    })
+                })
+                .unwrap_or(fallback);
+            let mut path = vec![start];
+            loop {
+                let current = *path.last().unwrap();
+                let next = sdbg
+                    .outgoing_edges(current)
+                    .1
+                    .into_iter()
+                    .filter(|edge| {
+                        sdbg.is_valid_edge(*edge)
+                            && !consumed[*edge as usize]
+                            && !path.contains(edge)
+                    })
+                    .min();
+                let Some(next) = next else {
+                    break;
+                };
+                path.push(next);
+            }
+
+            let reverse_begin = sdbg
+                .reverse_complement(*path.last().unwrap())
+                .ok_or_else(|| "missing k=1 reverse path start".to_string())?;
+            let reverse_end = sdbg
+                .reverse_complement(path[0])
+                .ok_or_else(|| "missing k=1 reverse path end".to_string())?;
+            let mut sequence = Vec::with_capacity(path.len() + 1);
+            sequence.push(base_ascii(sdbg.get_label(path[0])[0])?);
+            let mut depth = 0_u64;
+            for &edge in &path {
+                depth += u64::from(sdbg.edge_multiplicity(edge));
+                sequence.push(base_ascii(sdbg.get_w(edge))?);
+            }
+            let sequence = String::from_utf8(sequence).map_err(|error| error.to_string())?;
+            vertices.push(Vertex::new_k1(
+                path[0],
+                *path.last().unwrap(),
+                reverse_begin,
+                reverse_end,
+                depth,
+                path.len() as u32,
+                sequence,
+            ));
+            for edge in path {
+                consumed[edge as usize] = true;
+                if let Some(reverse) = sdbg.reverse_complement(edge) {
+                    consumed[reverse as usize] = true;
+                }
             }
         }
 
@@ -1375,6 +1499,13 @@ impl UnitigGraph {
 
     pub fn vertex_to_dna_string(&self, adapter: VertexAdapter) -> Result<String, String> {
         let adapter = self.unique_format(adapter);
+        if let Some(sequence) = &self.vertices[adapter.id].k1_sequence {
+            return if adapter.strand == 1 {
+                reverse_k1_sequence(sequence)
+            } else {
+                Ok(sequence.clone())
+            };
+        }
         let mut label = Vec::with_capacity(self.k() as usize + self.length(adapter) as usize);
         let mut current = self.e(adapter);
         for _ in 1..self.length(adapter) {
@@ -1396,6 +1527,24 @@ impl UnitigGraph {
         label.reverse();
         String::from_utf8(label).map_err(|error| error.to_string())
     }
+}
+
+fn reverse_k1_sequence(sequence: &str) -> Result<String, String> {
+    sequence
+        .bytes()
+        .rev()
+        .map(|base| {
+            let base = match base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                _ => return Err("invalid base in k=1 sequence".to_string()),
+            };
+            Ok(base)
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .and_then(|sequence| String::from_utf8(sequence).map_err(|error| error.to_string()))
 }
 
 fn base_ascii(base: u8) -> Result<u8, String> {

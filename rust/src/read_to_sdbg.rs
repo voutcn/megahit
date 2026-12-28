@@ -6,8 +6,8 @@ use crate::read_lib::{SequenceLib, SequenceLibCollection};
 use crate::sdbg::{MAX_MULTIPLICITY, SdbgBucketRecord};
 use crate::seq_to_sdbg::{
     BucketCountStats, BwtRow, NUM_BUCKETS, ParallelActivity, RowMultiplicity, SdbgBucketOutput,
-    SdbgBuildStats, SdbgWriter, prepare_output_items, reverse_complement, suffixed_path,
-    unpack_sequence_key,
+    SdbgBuildStats, SdbgWriter, prepare_output_items, reverse_complement, sdbg_output_memory,
+    sdbg_output_memory_bound, suffixed_path, unpack_sequence_key,
 };
 use crate::{Kmer, MAX_K};
 use rayon::ThreadPool;
@@ -168,6 +168,14 @@ impl<const WORDS: usize> DifferentialEngine for ReadBwtEngine<'_, WORDS> {
         self.reads.resident_bytes() as u64
     }
 
+    fn output_memory(&self, output: &Self::Output) -> u64 {
+        sdbg_output_memory(output, self.options.k.div_ceil(16))
+    }
+
+    fn output_memory_bound(&self, item_count: u64) -> u64 {
+        sdbg_output_memory_bound(item_count, self.options.k.div_ceil(16))
+    }
+
     fn encode_diff_base(&self, read_id: usize) -> i64 {
         (self.reads.full_offset(read_id) << 3) as i64
     }
@@ -261,6 +269,17 @@ impl<const WORDS: usize> DifferentialEngine for ReadSolidEngine<'_, WORDS> {
 
     fn memory_for_data(&self) -> u64 {
         self.reads.resident_bytes() as u64
+    }
+
+    fn output_memory(&self, output: &Self::Output) -> u64 {
+        (size_of::<SolidBucketOutput>()
+            + output.candidates.capacity() * size_of::<(usize, u64)>()
+            + output.multiplicities.capacity() * size_of::<(usize, u64)>()) as u64
+    }
+
+    fn output_memory_bound(&self, item_count: u64) -> u64 {
+        let per_item = 6 * size_of::<(usize, u64)>() + size_of::<ReadRow>();
+        size_of::<SolidBucketOutput>() as u64 + item_count.saturating_mul(per_item as u64)
     }
 
     fn encode_diff_base(&self, read_id: usize) -> i64 {
@@ -468,7 +487,7 @@ fn stream_read_bwt_differential(
     activity: &ParallelActivity,
 ) -> Result<EngineStats, String> {
     match options.k - 1 {
-        1..=32 => run_packed_read_bwt_engine::<1>(writer, options, reads, pool, activity),
+        0..=32 => run_packed_read_bwt_engine::<1>(writer, options, reads, pool, activity),
         33..=64 => run_packed_read_bwt_engine::<2>(writer, options, reads, pool, activity),
         65..=96 => run_packed_read_bwt_engine::<3>(writer, options, reads, pool, activity),
         97..=128 => run_packed_read_bwt_engine::<4>(writer, options, reads, pool, activity),
@@ -520,7 +539,7 @@ fn parallel_read_bucket_sizes(
     activity: &ParallelActivity,
 ) -> [usize; NUM_BUCKETS] {
     match options.k - 1 {
-        1..=32 => parallel_packed_read_bucket_sizes::<1>(options, reads, pool, activity),
+        0..=32 => parallel_packed_read_bucket_sizes::<1>(options, reads, pool, activity),
         33..=64 => parallel_packed_read_bucket_sizes::<2>(options, reads, pool, activity),
         65..=96 => parallel_packed_read_bucket_sizes::<3>(options, reads, pool, activity),
         97..=128 => parallel_packed_read_bucket_sizes::<4>(options, reads, pool, activity),
@@ -600,6 +619,7 @@ fn for_each_read_bwt_occurrence_at<const WORDS: usize>(
         return Ok(());
     }
     let full_offset = reads.full_offset(read_id);
+    let sorted_occurrences = &mut Vec::with_capacity(6);
     for offset in 0..=read_len - options.k - 1 {
         let for_sure_solid = options.solid_threshold == 1;
         if !for_sure_solid && !reads.solid.get(full_offset + offset) {
@@ -612,12 +632,71 @@ fn for_each_read_bwt_occurrence_at<const WORDS: usize>(
             .map(|index| reads.base(read_id, offset + index))
             .collect::<Vec<_>>();
         let reverse = reverse_complement(&edge);
-        add_read_occurrences::<WORDS>(&edge, false, left, right, full_offset + offset, emit)?;
-        if edge != reverse {
-            add_read_occurrences::<WORDS>(&reverse, true, left, right, full_offset + offset, emit)?;
+        if options.k == 1 {
+            sorted_occurrences.clear();
+            let mut collect = |bucket, full_offset| {
+                sorted_occurrences.push((bucket, full_offset));
+                Ok(())
+            };
+            add_read_occurrences::<WORDS>(
+                &edge,
+                false,
+                left,
+                right,
+                full_offset + offset,
+                &mut collect,
+            )?;
+            if edge != reverse {
+                add_read_occurrences::<WORDS>(
+                    &reverse,
+                    true,
+                    left,
+                    right,
+                    full_offset + offset,
+                    &mut collect,
+                )?;
+            }
+            sorted_occurrences.sort_unstable();
+            for &(bucket, full_offset) in sorted_occurrences.iter() {
+                emit(bucket, full_offset)?;
+            }
+        } else {
+            add_read_occurrences::<WORDS>(&edge, false, left, right, full_offset + offset, emit)?;
+            if edge != reverse {
+                add_read_occurrences::<WORDS>(
+                    &reverse,
+                    true,
+                    left,
+                    right,
+                    full_offset + offset,
+                    emit,
+                )?;
+            }
         }
     }
     Ok(())
+}
+
+fn edge_tip_sequence(edge: &[u8], k: usize) -> &[u8] {
+    if k == 1 { &edge[2..] } else { &edge[2..=k] }
+}
+
+fn read_edge_bucket<const WORDS: usize>(
+    key: &Kmer<WORDS>,
+    edge: &[u8],
+    edge_type: usize,
+    reverse_strand: bool,
+) -> usize {
+    if edge.len() != 2 {
+        return (key.words()[0] >> 48) as usize;
+    }
+    let base = match (edge_type, reverse_strand) {
+        (0, false) | (2, true) => edge[0],
+        (1, _) => edge[1],
+        (0, true) | (2, false) => edge.get(2).copied().unwrap_or(0),
+        _ => unreachable!(),
+    };
+    usize::from(base) << 14
 }
 
 fn add_read_occurrences<const WORDS: usize>(
@@ -632,14 +711,15 @@ fn add_read_occurrences<const WORDS: usize>(
     let strand = usize::from(reverse_strand);
     let mut write = |sequence: &[u8], edge_type: usize| -> Result<(), String> {
         let key = Kmer::<WORDS>::from_ascii(sequence);
+        let bucket = read_edge_bucket(&key, edge, edge_type, reverse_strand);
         emit(
-            (key.words()[0] >> 48) as usize,
+            bucket,
             ((absolute_offset << 3) | (edge_type << 1) | strand) as i64,
         )
     };
     if left {
         if reverse_strand {
-            write(&edge[2..=k], 0)?;
+            write(edge_tip_sequence(edge, k), 0)?;
         } else {
             write(&edge[..k - 1], 0)?;
         }
@@ -649,7 +729,7 @@ fn add_read_occurrences<const WORDS: usize>(
         if reverse_strand {
             write(&edge[..k - 1], 2)?;
         } else {
-            write(&edge[2..=k], 2)?;
+            write(edge_tip_sequence(edge, k), 2)?;
         }
     }
     Ok(())
@@ -680,7 +760,7 @@ fn read_bwt_item<const WORDS: usize>(
             },
         ),
         (0, true) | (2, false) => (
-            &edge[2..=k],
+            edge_tip_sequence(edge, k),
             BwtRow {
                 a: SENTINEL,
                 b: edge[1],
@@ -759,7 +839,7 @@ fn collect_solid_edges_differential(
         Ok(())
     };
     let stats = match options.k - 1 {
-        1..=32 => run_packed_solid_engine::<1>(options, reads, pool, activity, &mut consume),
+        0..=32 => run_packed_solid_engine::<1>(options, reads, pool, activity, &mut consume),
         33..=64 => run_packed_solid_engine::<2>(options, reads, pool, activity, &mut consume),
         65..=96 => run_packed_solid_engine::<3>(options, reads, pool, activity, &mut consume),
         97..=128 => run_packed_solid_engine::<4>(options, reads, pool, activity, &mut consume),
@@ -795,7 +875,7 @@ fn run_packed_solid_engine<const WORDS: usize>(
     reads: &PackedReads,
     pool: &ThreadPool,
     activity: &ParallelActivity,
-    consume: &mut dyn FnMut(SolidBucketOutput) -> Result<(), String>,
+    consume: &mut (dyn FnMut(SolidBucketOutput) -> Result<(), String> + Send),
 ) -> Result<EngineStats, String> {
     let engine = ReadSolidEngine::<WORDS> {
         options,
@@ -1172,6 +1252,9 @@ fn add_read_rows<const WORDS: usize>(
     let k = edge.len() - 1;
     call_read_row::<WORDS>(
         &edge[1..k],
+        edge,
+        1,
+        reverse_strand,
         BwtRow {
             a: edge[k],
             b: edge[0],
@@ -1191,7 +1274,7 @@ fn add_read_rows<const WORDS: usize>(
     };
     let tip = || {
         (
-            &edge[2..=k],
+            edge_tip_sequence(edge, k),
             BwtRow {
                 a: SENTINEL,
                 b: edge[1],
@@ -1201,21 +1284,24 @@ fn add_read_rows<const WORDS: usize>(
     };
     if left {
         let (s, row) = if reverse_strand { tip() } else { dollar() };
-        call_read_row::<WORDS>(s, row, callback)?;
+        call_read_row::<WORDS>(s, edge, 0, reverse_strand, row, callback)?;
     }
     if right {
         let (s, row) = if reverse_strand { dollar() } else { tip() };
-        call_read_row::<WORDS>(s, row, callback)?;
+        call_read_row::<WORDS>(s, edge, 2, reverse_strand, row, callback)?;
     }
     Ok(())
 }
 
 fn call_read_row<const WORDS: usize>(
     sequence: &[u8],
+    edge: &[u8],
+    edge_type: usize,
+    reverse_strand: bool,
     row: BwtRow,
     callback: &mut impl FnMut(Kmer<WORDS>, usize, BwtRow) -> Result<(), String>,
 ) -> Result<(), String> {
     let key = Kmer::<WORDS>::from_ascii(sequence);
-    let bucket = (key.words()[0] >> 48) as usize;
+    let bucket = read_edge_bucket(&key, edge, edge_type, reverse_strand);
     callback(key, bucket, row)
 }

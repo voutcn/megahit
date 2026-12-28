@@ -252,6 +252,43 @@ fn bubble_multiset_accepts_reordering_and_rejects_record_changes() {
 }
 
 #[test]
+fn read_to_sdbg_and_assemble_k1_support_short_and_empty_inputs() {
+    let temp = TempDir::new();
+    let library = temp.path("k1-library");
+    let graph = temp.path("k1-graph");
+    let mut reads = vec![b"ACGA".to_vec(); 4];
+    reads.push(b"A".to_vec());
+    reads.push(b"AC".to_vec());
+    build_graph(&library, &graph, &reads, 1);
+    let output = temp.path("k1-assembly");
+    assert_success(&assemble(
+        &graph,
+        &output,
+        2,
+        &["--min_standalone", "1", "--prune_level", "0"],
+    ));
+    let records = parse_fastx(&fs::read(suffixed(&output, ".contigs.fa")).unwrap()).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].sequence, b"ACGA");
+
+    let empty_library = temp.path("k1-empty-library");
+    let empty_graph = temp.path("k1-empty-graph");
+    build_graph(&empty_library, &empty_graph, &[], 1);
+    let empty_output = temp.path("k1-empty-assembly");
+    assert_success(&assemble(
+        &empty_graph,
+        &empty_output,
+        2,
+        &["--min_standalone", "1", "--prune_level", "0"],
+    ));
+    assert!(
+        fs::read(suffixed(&empty_output, ".contigs.fa"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn unitig_vertex_limit_matches_cpp_without_allocating_graph() {
     const MAX_VERTICES: usize = (u32::MAX - 1) as usize;
     validate_vertex_count(MAX_VERTICES - 1).unwrap();

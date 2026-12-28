@@ -22,7 +22,7 @@ impl<const WORDS: usize> Kmer<WORDS> {
 
     pub fn from_ascii(sequence: &[u8]) -> Kmer<WORDS> {
         assert!((1..=8).contains(&WORDS), "Kmer supports one to eight words");
-        assert!(!sequence.is_empty() && sequence.len() <= WORDS * BASES_PER_WORD);
+        assert!(sequence.len() <= WORDS * BASES_PER_WORD);
         let mut data = [0_u64; WORDS];
         for (index, base) in sequence.iter().enumerate() {
             let shift = (BASES_PER_WORD - 1 - index % BASES_PER_WORD) * 2;

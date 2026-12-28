@@ -75,6 +75,7 @@ fn run_impl(options: &AssembleOptions, parallel: bool) -> Result<usize, String> 
     };
     let activity = ParallelActivity::default();
     let mut sdbg = Sdbg::load_from_file(&options.sdbg_name)?;
+    let is_k1 = sdbg.k() == 1;
     let max_tip_len = if options.max_tip_len == -1 {
         (sdbg.k() * 2) as i32
     } else {
@@ -85,14 +86,15 @@ fn run_impl(options: &AssembleOptions, parallel: bool) -> Result<usize, String> 
     } else {
         options.min_depth
     };
-    if max_tip_len > 0 {
+    if max_tip_len > 0 && !is_k1 {
         remove_sdbg_tips_with_pool(&mut sdbg, max_tip_len, pool.as_ref())?;
     }
     let mut graph = UnitigGraph::new_with_threads(sdbg, options.num_cpu_threads)?;
     let bubble_path = suffixed_path(&options.output_prefix, ".bubble_seq.fa");
     let mut bubble_file = ContigFile::new(bubble_path)?;
 
-    for round in 1..=options.cleaning_rounds {
+    let cleaning_rounds = if is_k1 { 0 } else { options.cleaning_rounds };
+    for round in 1..=cleaning_rounds {
         let mut changed = false;
         if round > 1 {
             changed |= remove_tips(&mut graph, max_tip_len as u32, pool.as_ref(), &activity)? > 0;

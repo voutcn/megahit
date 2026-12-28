@@ -694,6 +694,10 @@ impl Sdbg {
     }
 
     fn get_label_into(&self, edge_id: u64, sequence: &mut [u8]) {
+        if self.k() == 1 {
+            sequence[0] = self.k1_label(edge_id);
+            return;
+        }
         let mut x = edge_id;
         for i in (0..self.k() as usize).rev() {
             if self.is_tip(x) {
@@ -764,6 +768,15 @@ impl Sdbg {
         if !self.is_valid_edge(edge_id) {
             return (-1, None);
         }
+        if self.k() == 1 {
+            let edges = self.k1_outgoing_edges(edge_id);
+            let status = if edges.len() > 1 {
+                2
+            } else {
+                edges.len() as i32
+            };
+            return (status, (edges.len() == 1).then(|| edges[0]));
+        }
         let mut next = self.forward(edge_id);
         let mut unique = None;
         loop {
@@ -803,6 +816,15 @@ impl Sdbg {
     pub(crate) fn unique_prev_edge_status(&self, edge_id: u64) -> (i32, Option<u64>) {
         if !self.is_valid_edge(edge_id) {
             return (-1, None);
+        }
+        if self.k() == 1 {
+            let edges = self.k1_incoming_edges(edge_id);
+            let status = if edges.len() > 1 {
+                2
+            } else {
+                edges.len() as i32
+            };
+            return (status, (edges.len() == 1).then(|| edges[0]));
         }
         let first = self.backward(edge_id);
         if first == EDGE_NULL_ID {
@@ -845,6 +867,10 @@ impl Sdbg {
         if !self.is_valid_edge(edge_id) {
             return (-1, EdgeList::default());
         }
+        if self.k() == 1 {
+            let edges = self.k1_outgoing_edges(edge_id);
+            return (edges.len() as i32, edges);
+        }
         let mut edges = EdgeList::default();
         let mut next = self.forward(edge_id);
         loop {
@@ -868,6 +894,10 @@ impl Sdbg {
     pub(crate) fn incoming_edges(&self, edge_id: u64) -> (i32, EdgeList) {
         if !self.is_valid_edge(edge_id) {
             return (-1, EdgeList::default());
+        }
+        if self.k() == 1 {
+            let edges = self.k1_incoming_edges(edge_id);
+            return (edges.len() as i32, edges);
         }
         let first = self.backward(edge_id);
         if first == EDGE_NULL_ID {
@@ -910,7 +940,12 @@ impl Sdbg {
     #[inline(always)]
     fn backward(&self, edge_id: u64) -> u64 {
         if !self.backward_cache.is_empty() {
-            return self.backward_cache[edge_id as usize] as u64;
+            let cached = self.backward_cache[edge_id as usize];
+            return if cached == u32::MAX {
+                EDGE_NULL_ID
+            } else {
+                cached as u64
+            };
         }
         let a = self.last_char_of(edge_id);
         if a == 0 || a > ALPHABET_SIZE as u8 {
@@ -918,6 +953,45 @@ impl Sdbg {
         }
         let count_a = self.rank_last(edge_id as i64 - 1) - self.rank_f[a as usize];
         self.select_w(a, count_a)
+    }
+
+    fn k1_label(&self, edge_id: u64) -> u8 {
+        if self.is_tip(edge_id) {
+            self.tip_char(edge_id, 0)
+        } else {
+            self.last_char_of(edge_id)
+        }
+    }
+
+    fn k1_w(&self, edge_id: u64) -> u8 {
+        let w = self.get_w(edge_id);
+        if w > ALPHABET_SIZE as u8 {
+            w - ALPHABET_SIZE as u8
+        } else {
+            w
+        }
+    }
+
+    fn k1_outgoing_edges(&self, edge_id: u64) -> EdgeList {
+        let target = self.k1_w(edge_id);
+        let mut edges = EdgeList::default();
+        for candidate in 0..self.size() {
+            if self.is_valid_edge(candidate) && self.k1_label(candidate) == target {
+                edges.push(candidate);
+            }
+        }
+        edges
+    }
+
+    fn k1_incoming_edges(&self, edge_id: u64) -> EdgeList {
+        let target = self.k1_label(edge_id);
+        let mut edges = EdgeList::default();
+        for candidate in 0..self.size() {
+            if self.is_valid_edge(candidate) && self.k1_w(candidate) == target {
+                edges.push(candidate);
+            }
+        }
+        edges
     }
 
     fn last_char_of(&self, edge_id: u64) -> u8 {
@@ -976,6 +1050,13 @@ impl Sdbg {
 
     fn index_binary_search(&self, sequence: &[u8]) -> Option<u64> {
         let k = self.k() as usize;
+        if k == 1 {
+            return (0..self.size()).find(|&edge| {
+                self.is_valid_edge(edge)
+                    && self.k1_label(edge) == sequence[0]
+                    && self.k1_w(edge) == sequence[1]
+            });
+        }
         let mut prefix_width = 0_usize;
         while (1_usize << (prefix_width * 2)) < self.prefix_lookup.len() {
             prefix_width += 1;

@@ -136,13 +136,15 @@ impl<R: BufRead> FastxReader<R> {
 
         if has_quality {
             let mut quality_len = 0;
-            while quality_len < record.sequence.len() {
+            let mut quality_lines = 0;
+            while quality_lines == 0 || quality_len < record.sequence.len() {
                 if !read_fastx_line_into(&mut self.reader, &mut self.scratch)? {
                     break;
                 }
+                quality_lines += 1;
                 quality_len += self.scratch.len();
             }
-            if quality_len != record.sequence.len() {
+            if quality_lines == 0 || quality_len != record.sequence.len() {
                 return Err(format!(
                     "truncated quality for record {}",
                     String::from_utf8_lossy(&record.name)

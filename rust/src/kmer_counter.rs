@@ -120,6 +120,21 @@ impl<K: CountKey> DifferentialEngine for CountEngine<'_, K> {
             as u64
     }
 
+    fn output_memory(&self, output: &Self::Output) -> u64 {
+        (size_of::<CountBucketOutput<K>>()
+            + output.solid_keys.capacity() * size_of::<(K, u16)>()
+            + output.multiplicities.capacity() * size_of::<usize>()) as u64
+    }
+
+    fn output_memory_bound(&self, item_count: u64) -> u64 {
+        let per_item = 2 * (size_of::<(K, u16)>() + size_of::<usize>());
+        size_of::<CountBucketOutput<K>>() as u64 + item_count.saturating_mul(per_item as u64)
+    }
+
+    fn extraction_scratch_bytes(&self) -> u64 {
+        (65_536 * size_of::<i64>()) as u64
+    }
+
     fn encode_diff_base(&self, read_id: usize) -> i64 {
         (self.package.sequence_start(read_id) << 1) as i64
     }

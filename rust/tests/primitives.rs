@@ -332,6 +332,12 @@ fn kmer_base_access_and_mutation_use_high_aligned_two_bit_positions() {
     assert_eq!(kmer_ascii(&kmer, 3), b"TTA");
 }
 
+#[test]
+fn empty_kmer_is_an_all_zero_zero_length_key() {
+    let key = Kmer::<1>::from_ascii(&[]);
+    assert_eq!(key.words(), &[0]);
+}
+
 fn run_core(args: &[&str], input: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_megahit_core"))
         .args(args)

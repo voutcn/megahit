@@ -1004,7 +1004,7 @@ impl Driver {
         self.logger.info(&format!("MEGAHIT {PACKAGE_VERSION}"));
         if self.options.hw_accel {
             self.logger
-                .info("Using native Rust core with run-time CPU feature detection");
+                .info("Using native Rust core with compile-time CPU targeting");
         } else {
             self.logger
                 .info("Using native Rust core without hardware dispatch by request");

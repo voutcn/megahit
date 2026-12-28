@@ -1,8 +1,10 @@
 use crate::kmsort::{KmsortItem, kmsort};
 use rayon::ThreadPool;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::sync_channel;
 
 pub(crate) const NUM_BUCKETS: usize = 1 << 16;
 pub(crate) const DIFFERENTIAL_LIMIT: i64 = (1_i64 << 31) - 1;
@@ -363,11 +365,24 @@ where
         }
         return items;
     }
-    let mut offsets = Vec::with_capacity(remaining as usize);
-    while let Some(full_offset) = fetcher.next() {
-        offsets.push(full_offset);
+    let chunk_size = usize::try_from(parallel_threshold)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let mut items = Vec::with_capacity(remaining as usize);
+    loop {
+        let mut offsets = Vec::with_capacity(chunk_size.min(fetcher.remaining() as usize));
+        while offsets.len() < chunk_size {
+            let Some(full_offset) = fetcher.next() else {
+                break;
+            };
+            offsets.push(full_offset);
+        }
+        if offsets.is_empty() {
+            break;
+        }
+        items.extend(offsets.into_par_iter().map(&operation).collect::<Vec<_>>());
     }
-    offsets.into_par_iter().map(operation).collect()
+    items
 }
 
 pub(crate) fn sort_offset_items<T>(items: &mut [T], parallel_threshold: usize)
@@ -441,7 +456,9 @@ fn adjust_memory(
     mem_flag: i32,
     n_threads: usize,
     bytes_per_lv2_item: usize,
+    working_reserve: u64,
 ) -> Result<MemoryPlan, String> {
+    let memory_for_data = memory_for_data.saturating_add(working_reserve);
     let total = layout.total_items();
     if total == 0 {
         return Ok(MemoryPlan::default());
@@ -543,6 +560,11 @@ pub(crate) trait DifferentialEngine: Sync {
 
     fn num_sequences(&self) -> usize;
     fn memory_for_data(&self) -> u64;
+    fn output_memory(&self, output: &Self::Output) -> u64;
+    fn output_memory_bound(&self, item_count: u64) -> u64;
+    fn extraction_scratch_bytes(&self) -> u64 {
+        0
+    }
     fn encode_diff_base(&self, sequence_id: usize) -> i64;
     fn scan_sequence<F>(&self, sequence_id: usize, emit: &mut F) -> Result<(), String>
     where
@@ -574,13 +596,86 @@ pub(crate) struct EngineRun<O> {
     pub stats: EngineStats,
 }
 
+fn stream_rank_outputs<'a, E: DifferentialEngine>(
+    engine: &'a E,
+    layout: &'a BucketLayout,
+    offsets: &'a DifferentialOffsets,
+    ranks: &'a [usize],
+    n_threads: usize,
+    pool: &'a ThreadPool,
+    consume: &'a mut (dyn FnMut(E::Output) -> Result<(), String> + Send + 'a),
+) -> Result<u64, String> {
+    pool.scope(|scope: &rayon::Scope<'a>| {
+        let total = ranks.len();
+        let (sender, receiver) = sync_channel::<(usize, Result<E::Output, String>)>(n_threads);
+        let spawn = |scope: &rayon::Scope<'a>, index: usize| {
+            let rank = ranks[index];
+            let bucket = layout.real_id(rank);
+            let sender = sender.clone();
+            scope.spawn(move |_| {
+                let mut fetcher = OffsetFetcher::new(offsets, layout, rank);
+                let result = engine
+                    .extract_bucket(bucket, &mut fetcher)
+                    .and_then(|items| engine.postprocess_bucket(bucket, items));
+                let _ = sender.send((index, result));
+            });
+        };
+        for index in 0..n_threads.min(total) {
+            spawn(scope, index);
+        }
+        let mut next_spawn = n_threads.min(total);
+        let mut next_consume = 0_usize;
+        let mut received = 0_usize;
+        let mut pending = BTreeMap::new();
+        let mut live_bytes = 0_u64;
+        let mut peak = 0_u64;
+        let mut error = None;
+        while received < total {
+            let Ok((index, result)) = receiver.recv() else {
+                error.get_or_insert_with(|| "rank output channel closed".to_string());
+                break;
+            };
+            received += 1;
+            match result {
+                Ok(output) => {
+                    let bytes = engine.output_memory(&output);
+                    live_bytes = live_bytes.saturating_add(bytes);
+                    peak = peak.max(live_bytes);
+                    pending.insert(index, (output, bytes));
+                }
+                Err(result_error) => {
+                    error.get_or_insert(result_error);
+                }
+            }
+            while let Some((output, bytes)) = pending.remove(&next_consume) {
+                if error.is_none() {
+                    if let Err(consume_error) = consume(output) {
+                        error = Some(consume_error);
+                    }
+                }
+                live_bytes = live_bytes.saturating_sub(bytes);
+                next_consume += 1;
+            }
+            if error.is_none() && next_spawn < total {
+                spawn(scope, next_spawn);
+                next_spawn += 1;
+            }
+        }
+        if let Some(error) = error {
+            Err(error)
+        } else {
+            Ok(peak)
+        }
+    })
+}
+
 pub(crate) fn run_engine_with_consumer<E: DifferentialEngine>(
     engine: &E,
     pool: &ThreadPool,
     host_mem: u64,
     mem_flag: i32,
     n_threads: usize,
-    consume: &mut dyn FnMut(E::Output) -> Result<(), String>,
+    consume: &mut (dyn FnMut(E::Output) -> Result<(), String> + Send),
 ) -> Result<EngineStats, String> {
     if n_threads == 0 {
         return Err("thread count must be positive".to_string());
@@ -626,6 +721,13 @@ pub(crate) fn run_engine_with_consumer<E: DifferentialEngine>(
     let mut layout = BucketLayout::new(counts, diff_bases);
     layout.prepare_partitions(num_sequences);
     let bytes_per_item = size_of::<E::Item>();
+    let output_reserve = engine
+        .output_memory_bound(layout.max_bucket_size())
+        .saturating_mul(n_threads as u64);
+    let extraction_reserve = engine
+        .extraction_scratch_bytes()
+        .saturating_mul(n_threads as u64);
+    let working_reserve = output_reserve.saturating_add(extraction_reserve);
     let plan = adjust_memory(
         &layout,
         engine
@@ -635,6 +737,7 @@ pub(crate) fn run_engine_with_consumer<E: DifferentialEngine>(
         mem_flag,
         n_threads,
         bytes_per_item,
+        working_reserve,
     )?;
     let mut stats = EngineStats::default();
     let mut start = 0_usize;
@@ -670,26 +773,41 @@ pub(crate) fn run_engine_with_consumer<E: DifferentialEngine>(
         let nonempty_ranks = (start..end)
             .filter(|&rank| layout.bucket_sizes[rank] != 0)
             .collect::<Vec<_>>();
-        let batch_outputs = pool.install(|| {
-            nonempty_ranks
-                .par_iter()
-                .map(|&rank| {
-                    let bucket = layout.real_id(rank);
-                    let mut fetcher = OffsetFetcher::new(&offsets, &layout, rank);
-                    let items = engine.extract_bucket(bucket, &mut fetcher)?;
-                    engine.postprocess_bucket(bucket, items)
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })?;
-        for output in batch_outputs {
-            consume(output)?;
+        let base_working_bytes =
+            num_lv1 * LV1_BYTES_PER_ITEM + num_lv2 * bytes_per_item.max(1) as u64;
+        if n_threads == 1 {
+            for &rank in &nonempty_ranks {
+                let bucket = layout.real_id(rank);
+                let mut fetcher = OffsetFetcher::new(&offsets, &layout, rank);
+                let items = engine.extract_bucket(bucket, &mut fetcher)?;
+                let output = engine.postprocess_bucket(bucket, items)?;
+                let output_bytes = engine.output_memory(&output);
+                stats.sort_working_bytes = stats.sort_working_bytes.max(
+                    base_working_bytes
+                        .saturating_add(output_bytes)
+                        .saturating_add(extraction_reserve),
+                );
+                consume(output)?;
+            }
+        } else {
+            let output_peak = stream_rank_outputs(
+                engine,
+                &layout,
+                &offsets,
+                &nonempty_ranks,
+                n_threads,
+                pool,
+                &mut *consume,
+            )?;
+            stats.sort_working_bytes = stats.sort_working_bytes.max(
+                base_working_bytes
+                    .saturating_add(output_peak)
+                    .saturating_add(extraction_reserve),
+            );
         }
         stats.lv1_iterations += 1;
         stats.differential_offsets += num_lv1;
         stats.large_differences += offsets.special_len() as u64;
-        stats.sort_working_bytes = stats
-            .sort_working_bytes
-            .max(num_lv1 * LV1_BYTES_PER_ITEM + num_lv2 * bytes_per_item.max(1) as u64);
         start = end;
     }
     Ok(stats)
@@ -847,6 +965,15 @@ mod tests {
 
         fn memory_for_data(&self) -> u64 {
             0
+        }
+
+        fn output_memory(&self, output: &Self::Output) -> u64 {
+            (size_of::<Self::Output>() + output.1.capacity() * size_of::<i64>()) as u64
+        }
+
+        fn output_memory_bound(&self, item_count: u64) -> u64 {
+            size_of::<Self::Output>() as u64
+                + item_count.saturating_mul((2 * size_of::<i64>()) as u64)
         }
 
         fn encode_diff_base(&self, sequence_id: usize) -> i64 {

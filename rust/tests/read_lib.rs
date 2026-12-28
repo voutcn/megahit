@@ -1,4 +1,5 @@
 use megahit::read_lib::{SequenceLibCollection, SequencePackage};
+use megahit::sequence::parse_fastx;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -411,6 +412,20 @@ fn fetch_sequence_matches_base_oracle_at_all_alignments() {
             "sequence={sequence_id} len={length}"
         );
     }
+}
+
+#[test]
+fn fastq_requires_a_physical_quality_line() {
+    let records = parse_fastx(b"@empty\n\n+\n\n@next\nAC\n+\nII\n").unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records[0].sequence.is_empty());
+    assert_eq!(records[1].sequence, b"AC");
+
+    let error = parse_fastx(b"@empty\n\n+").unwrap_err();
+    assert!(error.contains("truncated quality"), "{error}");
+
+    let error = parse_fastx(b"@empty\n\n+@next\nAC\n+\nII\n").unwrap_err();
+    assert!(error.contains("truncated quality"), "{error}");
 }
 
 #[test]

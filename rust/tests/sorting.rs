@@ -545,6 +545,45 @@ fn seq2sdbg_k255_matches_cpp() {
 }
 
 #[test]
+fn read2sdbg_k1_supports_zero_length_nodes_and_empty_input() {
+    let temp = TempDir::new();
+    let library = temp.path("k1-library");
+    let mut reads = vec![b"ACGA".to_vec(); 1024];
+    reads.push(b"A".to_vec());
+    reads.push(b"AC".to_vec());
+    build_library(&library, &reads);
+    let options = Read2SdbgOptions {
+        k: 1,
+        solid_threshold: 1,
+        host_mem: 1_000_000.0,
+        n_threads: 4,
+        read_lib_file: library,
+        output_prefix: temp.path("k1-output"),
+        mem_flag: 1,
+        need_mercy: false,
+    };
+    let counts = count_read_buckets(&options).unwrap();
+    assert!(counts.bucket_sizes.iter().sum::<usize>() > 0);
+    assert!(counts.parallel_workers > 1);
+    run_read(&options).unwrap();
+
+    let empty_library = temp.path("k1-empty-library");
+    build_library(&empty_library, &[]);
+    let empty_output = temp.path("k1-empty-output");
+    run_read(&Read2SdbgOptions {
+        read_lib_file: empty_library,
+        output_prefix: empty_output.clone(),
+        ..options
+    })
+    .unwrap();
+    assert!(
+        fs::read(suffixed(&empty_output, ".sdbg.0"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn low_memory_batches_preserve_cpp_artifacts() {
     let temp = TempDir::new();
     let library = temp.path("graph-library");
@@ -795,6 +834,99 @@ fn rayon_workers_preserve_multirecord_semantics() {
     assert_eq!(
         fs::read_to_string(suffixed(&iterate_parallel, ".edges.info")).unwrap(),
         fs::read_to_string(suffixed(&iterate_repeated, ".edges.info")).unwrap()
+    );
+}
+
+#[test]
+fn mem_flag2_high_cardinality_output_respects_batch_budget() {
+    const CHILD: &str = "MEGAHIT_HIGH_CARDINALITY_ALLOCATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mem_flag2_high_cardinality_output_respects_batch_budget",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    let temp = TempDir::new();
+    let library = temp.path("high-cardinality-library");
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    let sequence = (0..4_000_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            b"ACGT"[(state >> 62) as usize]
+        })
+        .collect::<Vec<_>>();
+    build_library(&library, &[sequence]);
+    let output = temp.path("high-cardinality-output");
+    let options = Read2SdbgOptions {
+        k: 255,
+        solid_threshold: 2,
+        host_mem: 32_000_000.0,
+        n_threads: 4,
+        read_lib_file: library,
+        output_prefix: output.clone(),
+        mem_flag: 2,
+        need_mercy: false,
+    };
+    let before = CURRENT_ALLOCATED.load(Ordering::Relaxed);
+    PEAK_ALLOCATED.store(before, Ordering::Relaxed);
+    let stats = run_read(&options).unwrap();
+    let measured = PEAK_ALLOCATED.load(Ordering::Relaxed) - before;
+    println!(
+        "high-cardinality allocation: measured={} estimated={}",
+        measured, stats.estimated_peak_bytes
+    );
+
+    let cpp_output = temp.path("high-cardinality-cpp-output");
+    let cpp = Command::new(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("release/megahit_core"),
+    )
+    .args([
+        "read2sdbg",
+        "-k",
+        "255",
+        "-m",
+        "2",
+        "--host_mem",
+        "32000000",
+        "--num_cpu_threads",
+        "4",
+        "--read_lib_file",
+        options.read_lib_file.to_str().unwrap(),
+        "--output_prefix",
+        cpp_output.to_str().unwrap(),
+        "--mem_flag",
+        "2",
+    ])
+    .output()
+    .unwrap();
+    assert!(cpp.status.success(), "{cpp:?}");
+    let mut rust_records = decoded_sdbg(&output);
+    let mut cpp_records = decoded_sdbg(&cpp_output);
+    rust_records.sort();
+    cpp_records.sort();
+    assert_eq!(rust_records, cpp_records);
+    assert!(
+        measured <= 64_000_000,
+        "measured {measured} exceeds 64000000-byte bound"
+    );
+    assert!(
+        measured <= stats.estimated_peak_bytes + 65_536,
+        "measured {measured}, tracked {}",
+        stats.estimated_peak_bytes
     );
 }
 

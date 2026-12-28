@@ -122,6 +122,23 @@ fn assert_intermediate_identity(first: &Path, second: &Path) {
 }
 
 #[test]
+fn native_core_log_describes_compile_time_cpu_targeting() {
+    let scratch = TestDir::new("native-cpu-mode");
+    let output = scratch.0.join("out");
+    assert_success(&run_megahit(&[
+        "--test",
+        "--keep-tmp-files",
+        "-t",
+        "4",
+        "-o",
+        &output.to_string_lossy(),
+    ]));
+    let log = fs::read_to_string(output.join("log")).unwrap();
+    assert!(log.contains("compile-time CPU targeting"), "{log}");
+    assert!(!log.contains("run-time CPU feature detection"), "{log}");
+}
+
+#[test]
 fn bundled_test_is_repeatable_and_resumable() {
     let scratch = TestDir::new("bundled");
     let first = scratch.0.join("first");

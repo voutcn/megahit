@@ -321,6 +321,19 @@ pub(crate) struct SdbgBucketOutput {
     pub items: Vec<OutputItem>,
 }
 
+pub(crate) fn sdbg_output_memory(output: &SdbgBucketOutput, words_per_tip_label: usize) -> u64 {
+    (size_of::<SdbgBucketOutput>()
+        + output.items.capacity() * size_of::<OutputItem>()
+        + output.items.len() * words_per_tip_label * size_of::<u32>()) as u64
+}
+
+pub(crate) fn sdbg_output_memory_bound(item_count: u64, words_per_tip_label: usize) -> u64 {
+    let per_item = 2 * size_of::<OutputItem>()
+        + 2 * words_per_tip_label * size_of::<u32>()
+        + size_of::<BwtRow>();
+    size_of::<SdbgBucketOutput>() as u64 + item_count.saturating_mul(per_item as u64)
+}
+
 struct SequenceEngine<'a, const WORDS: usize> {
     input: &'a PackedSequenceInput,
     k: usize,
@@ -337,6 +350,18 @@ impl<const WORDS: usize> DifferentialEngine for SequenceEngine<'_, WORDS> {
 
     fn memory_for_data(&self) -> u64 {
         self.input.resident_bytes() as u64
+    }
+
+    fn output_memory(&self, output: &Self::Output) -> u64 {
+        sdbg_output_memory(output, self.k.div_ceil(BASES_PER_WORD))
+    }
+
+    fn output_memory_bound(&self, item_count: u64) -> u64 {
+        sdbg_output_memory_bound(item_count, self.k.div_ceil(BASES_PER_WORD))
+    }
+
+    fn extraction_scratch_bytes(&self) -> u64 {
+        (65_536 * size_of::<i64>()) as u64
     }
 
     fn encode_diff_base(&self, sequence_id: usize) -> i64 {
