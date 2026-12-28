@@ -588,12 +588,17 @@ pub(crate) struct EngineStats {
     pub large_differences: u64,
     pub sort_working_bytes: u64,
     pub temp_files_remaining: usize,
+    pub pending_outputs: usize,
 }
 
 #[cfg(test)]
 pub(crate) struct EngineRun<O> {
     pub outputs: Vec<O>,
     pub stats: EngineStats,
+}
+
+fn pending_entry_bytes<E: DifferentialEngine>() -> u64 {
+    (size_of::<(usize, E::Output, u64)>() + 3 * size_of::<usize>()) as u64
 }
 
 fn stream_rank_outputs<'a, E: DifferentialEngine>(
@@ -604,9 +609,10 @@ fn stream_rank_outputs<'a, E: DifferentialEngine>(
     n_threads: usize,
     pool: &'a ThreadPool,
     consume: &'a mut (dyn FnMut(E::Output) -> Result<(), String> + Send + 'a),
-) -> Result<u64, String> {
+) -> Result<(u64, usize), String> {
     pool.scope(|scope: &rayon::Scope<'a>| {
         let total = ranks.len();
+        let pending_entry_bytes = pending_entry_bytes::<E>();
         let (sender, receiver) = sync_channel::<(usize, Result<E::Output, String>)>(n_threads);
         let spawn = |scope: &rayon::Scope<'a>, index: usize| {
             let rank = ranks[index];
@@ -627,10 +633,11 @@ fn stream_rank_outputs<'a, E: DifferentialEngine>(
         let mut next_consume = 0_usize;
         let mut received = 0_usize;
         let mut pending = BTreeMap::new();
+        let mut pending_peak = 0_usize;
         let mut live_bytes = 0_u64;
         let mut peak = 0_u64;
         let mut error = None;
-        while received < total {
+        while received < next_spawn {
             let Ok((index, result)) = receiver.recv() else {
                 error.get_or_insert_with(|| "rank output channel closed".to_string());
                 break;
@@ -638,10 +645,13 @@ fn stream_rank_outputs<'a, E: DifferentialEngine>(
             received += 1;
             match result {
                 Ok(output) => {
-                    let bytes = engine.output_memory(&output);
+                    let bytes = engine
+                        .output_memory(&output)
+                        .saturating_add(pending_entry_bytes);
                     live_bytes = live_bytes.saturating_add(bytes);
                     peak = peak.max(live_bytes);
                     pending.insert(index, (output, bytes));
+                    pending_peak = pending_peak.max(pending.len());
                 }
                 Err(result_error) => {
                     error.get_or_insert(result_error);
@@ -656,7 +666,7 @@ fn stream_rank_outputs<'a, E: DifferentialEngine>(
                 live_bytes = live_bytes.saturating_sub(bytes);
                 next_consume += 1;
             }
-            if error.is_none() && next_spawn < total {
+            while error.is_none() && next_spawn < total && next_spawn - next_consume < n_threads {
                 spawn(scope, next_spawn);
                 next_spawn += 1;
             }
@@ -664,7 +674,7 @@ fn stream_rank_outputs<'a, E: DifferentialEngine>(
         if let Some(error) = error {
             Err(error)
         } else {
-            Ok(peak)
+            Ok((peak, pending_peak))
         }
     })
 }
@@ -727,7 +737,10 @@ pub(crate) fn run_engine_with_consumer<E: DifferentialEngine>(
     let extraction_reserve = engine
         .extraction_scratch_bytes()
         .saturating_mul(n_threads as u64);
-    let working_reserve = output_reserve.saturating_add(extraction_reserve);
+    let pending_reserve = pending_entry_bytes::<E>().saturating_mul(n_threads as u64);
+    let working_reserve = output_reserve
+        .saturating_add(extraction_reserve)
+        .saturating_add(pending_reserve);
     let plan = adjust_memory(
         &layout,
         engine
@@ -790,7 +803,7 @@ pub(crate) fn run_engine_with_consumer<E: DifferentialEngine>(
                 consume(output)?;
             }
         } else {
-            let output_peak = stream_rank_outputs(
+            let (output_peak, pending_peak) = stream_rank_outputs(
                 engine,
                 &layout,
                 &offsets,
@@ -799,6 +812,7 @@ pub(crate) fn run_engine_with_consumer<E: DifferentialEngine>(
                 pool,
                 &mut *consume,
             )?;
+            stats.pending_outputs = stats.pending_outputs.max(pending_peak);
             stats.sort_working_bytes = stats.sort_working_bytes.max(
                 base_working_bytes
                     .saturating_add(output_peak)
@@ -953,6 +967,8 @@ mod tests {
     struct TestEngine {
         occurrences: Vec<Vec<(usize, i64)>>,
         bases: Vec<i64>,
+        slow_bucket: Option<usize>,
+        fail_bucket: Option<usize>,
     }
 
     impl DifferentialEngine for TestEngine {
@@ -1005,6 +1021,12 @@ mod tests {
             bucket: usize,
             items: Vec<Self::Item>,
         ) -> Result<Self::Output, String> {
+            if self.slow_bucket == Some(bucket) {
+                std::thread::sleep(std::time::Duration::from_millis(1_000));
+            }
+            if self.fail_bucket == Some(bucket) {
+                return Err(format!("injected rank error {bucket}"));
+            }
             Ok((bucket, items))
         }
     }
@@ -1039,7 +1061,15 @@ mod tests {
                 .cmp(&values_a.len())
                 .then(bucket_b.cmp(bucket_a))
         });
-        (TestEngine { occurrences, bases }, expected)
+        (
+            TestEngine {
+                occurrences,
+                bases,
+                slow_bucket: None,
+                fail_bucket: None,
+            },
+            expected,
+        )
     }
 
     fn run_test_engine(engine: &TestEngine) -> EngineRun<(usize, Vec<i64>)> {
@@ -1055,6 +1085,8 @@ mod tests {
         let engine = TestEngine {
             occurrences: vec![vec![(7168, 4), (0, 8), (1, 12), (0, 16)]],
             bases: vec![0],
+            slow_bucket: None,
+            fail_bucket: None,
         };
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
@@ -1065,6 +1097,74 @@ mod tests {
             run.outputs,
             vec![(0, vec![8, 16]), (7168, vec![4]), (1, vec![12])]
         );
+    }
+
+    #[test]
+    fn delayed_first_rank_bounds_pending_outputs_and_preserves_rank_order() {
+        let bases = (1..=16)
+            .map(|value| (value as i64) << 40)
+            .collect::<Vec<_>>();
+        let mut occurrences = (0..64).map(|offset| (0, offset * 2)).collect::<Vec<_>>();
+        for bucket in 1..16 {
+            occurrences.push((bucket, bases[bucket]));
+        }
+        let engine = TestEngine {
+            occurrences: vec![occurrences],
+            bases: vec![0],
+            slow_bucket: Some(0),
+            fail_bucket: None,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let run = run_engine(&engine, &pool, 1_000_000, 1, 4).unwrap();
+        let expected = std::iter::once((0, (0..64).map(|offset| offset * 2).collect::<Vec<_>>()))
+            .chain((1..16).rev().map(|bucket| (bucket, vec![bases[bucket]])))
+            .collect::<Vec<_>>();
+        assert_eq!(run.outputs, expected);
+        assert!(
+            run.stats.pending_outputs > 0,
+            "later ranks were not retained"
+        );
+        assert!(
+            run.stats.pending_outputs <= 4,
+            "pending outputs {} exceeded the four-result bound",
+            run.stats.pending_outputs
+        );
+    }
+
+    #[test]
+    fn delayed_rank_error_stops_admission_and_drains_in_flight_results() {
+        let bases = (1..=16)
+            .map(|value| (value as i64) << 40)
+            .collect::<Vec<_>>();
+        let mut occurrences = (0..64).map(|offset| (0, offset * 2)).collect::<Vec<_>>();
+        for bucket in 1..16 {
+            occurrences.push((bucket, bases[bucket]));
+        }
+        let engine = TestEngine {
+            occurrences: vec![occurrences],
+            bases: vec![0],
+            slow_bucket: Some(0),
+            fail_bucket: Some(15),
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut consumed = Vec::new();
+        let error = run_engine_with_consumer(&engine, &pool, 1_000_000, 1, 4, &mut |output| {
+            consumed.push(output);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error, "injected rank error 15");
+        let expected = std::iter::once((0, (0..64).map(|offset| offset * 2).collect::<Vec<_>>()))
+            .chain((1..16).rev().map(|bucket| (bucket, vec![bases[bucket]])))
+            .collect::<Vec<_>>();
+        assert!(consumed.len() < expected.len());
+        assert_eq!(consumed, expected[..consumed.len()]);
     }
 
     #[test]

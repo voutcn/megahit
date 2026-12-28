@@ -164,6 +164,7 @@ impl Vertex {
         total_depth: u64,
         length: u32,
         sequence: String,
+        is_looped: bool,
     ) -> Self {
         let mut vertex = Self::new(
             begin,
@@ -172,7 +173,7 @@ impl Vertex {
             reverse_end,
             total_depth,
             length,
-            false,
+            is_looped,
         );
         vertex.k1_sequence = Some(sequence);
         vertex
@@ -573,23 +574,35 @@ impl UnitigGraph {
                 })
                 .unwrap_or(fallback);
             let mut path = vec![start];
+            let mut orientation_filtered = false;
+            let mut closed_cycle = false;
+            let mut candidates = Vec::new();
             loop {
+                candidates.clear();
                 let current = *path.last().unwrap();
-                let next = sdbg
-                    .outgoing_edges(current)
-                    .1
-                    .into_iter()
-                    .filter(|edge| {
-                        sdbg.is_valid_edge(*edge)
-                            && !consumed[*edge as usize]
-                            && !path.contains(edge)
-                    })
-                    .min();
-                let Some(next) = next else {
+                for next in sdbg.outgoing_edges(current).1 {
+                    if !sdbg.is_valid_edge(next) {
+                        continue;
+                    }
+                    if path.contains(&next) {
+                        closed_cycle |= next == path[0];
+                        continue;
+                    }
+                    let reverse = sdbg
+                        .reverse_complement(next)
+                        .ok_or_else(|| format!("missing k=1 reverse complement for edge {next}"))?;
+                    if path.contains(&reverse) {
+                        orientation_filtered = true;
+                        continue;
+                    }
+                    candidates.push(next);
+                }
+                if candidates.len() != 1 || consumed[candidates[0] as usize] {
                     break;
-                };
-                path.push(next);
+                }
+                path.push(candidates[0]);
             }
+            let is_looped = closed_cycle && !orientation_filtered && candidates.is_empty();
 
             let reverse_begin = sdbg
                 .reverse_complement(*path.last().unwrap())
@@ -613,6 +626,7 @@ impl UnitigGraph {
                 depth,
                 path.len() as u32,
                 sequence,
+                is_looped,
             ));
             for edge in path {
                 consumed[edge as usize] = true;
@@ -1931,6 +1945,56 @@ mod tests {
             .unwrap();
             assert_same_graph(&serial, &parallel);
         }
+    }
+
+    #[test]
+    fn k1_constructor_stops_at_branches_and_handles_dense_ids_and_self_loops() {
+        let temp =
+            std::env::temp_dir().join(format!("megahit-k1-constructor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir(&temp).unwrap();
+        let _guard = TestDir(temp.clone());
+        let branch_temp = temp.join("branch");
+        fs::create_dir(&branch_temp).unwrap();
+        let reads = [
+            b"ACGA".to_vec(),
+            b"ACGA".to_vec(),
+            b"ACTA".to_vec(),
+            b"ACTA".to_vec(),
+        ];
+        let prefix = build_refresh_graph(&branch_temp, &reads, 1);
+        let graph =
+            UnitigGraph::new_with_threads(Sdbg::load_from_file(&prefix).unwrap(), 2).unwrap();
+        assert_eq!(graph.size(), 5);
+        let mut palindromes = 0;
+        for index in 0..graph.size() {
+            let adapter = graph.make_vertex_adapter(index, 0);
+            palindromes += usize::from(graph.is_palindrome(adapter));
+            for strand in 0..2 {
+                let adapter = graph.make_vertex_adapter(index, strand);
+                let begin = graph.b(adapter) as usize;
+                let reverse_begin = graph.rb(adapter) as usize;
+                assert_eq!(graph.id_map[begin], index);
+                assert_eq!(graph.id_map[reverse_begin], index);
+                assert_eq!(graph.adapter_for_sdbg_edge(begin as u64).unwrap().id, index);
+                assert_eq!(
+                    graph
+                        .adapter_for_sdbg_edge(reverse_begin as u64)
+                        .unwrap()
+                        .id,
+                    index
+                );
+            }
+        }
+        assert_eq!(palindromes, 2);
+
+        let loop_temp = temp.join("loop");
+        fs::create_dir(&loop_temp).unwrap();
+        let prefix = build_refresh_graph(&loop_temp, &[b"AAAA".to_vec(), b"AAAA".to_vec()], 1);
+        let graph =
+            UnitigGraph::new_with_threads(Sdbg::load_from_file(&prefix).unwrap(), 2).unwrap();
+        assert_eq!(graph.size(), 1);
+        assert!(graph.is_loop(graph.make_vertex_adapter(0, 0)));
     }
 
     #[test]

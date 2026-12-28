@@ -289,6 +289,76 @@ fn read_to_sdbg_and_assemble_k1_support_short_and_empty_inputs() {
 }
 
 #[test]
+fn k1_branched_reads_preserve_unitig_boundaries_and_repeatability() {
+    let temp = TempDir::new();
+    let library = temp.path("k1-branched-library");
+    let graph = temp.path("k1-branched-graph");
+    build_library(
+        &library,
+        &[
+            b"ACGA".to_vec(),
+            b"ACGA".to_vec(),
+            b"ACTA".to_vec(),
+            b"ACTA".to_vec(),
+        ],
+    );
+    run_read2sdbg(&Read2SdbgOptions {
+        k: 1,
+        solid_threshold: 1,
+        host_mem: 1_000_000_000.0,
+        n_threads: 2,
+        read_lib_file: library,
+        output_prefix: graph.clone(),
+        mem_flag: 1,
+        need_mercy: false,
+    })
+    .unwrap();
+
+    let first = temp.path("k1-branched-first");
+    let second = temp.path("k1-branched-second");
+    for output in [&first, &second] {
+        assert_success(&assemble(
+            &graph,
+            output,
+            2,
+            &["--min_standalone", "1", "--prune_level", "0"],
+        ));
+    }
+    let first_bytes = fs::read(suffixed(&first, ".contigs.fa")).unwrap();
+    let second_bytes = fs::read(suffixed(&second, ".contigs.fa")).unwrap();
+    assert_eq!(first_bytes, second_bytes);
+    let records = parse_fastx(&first_bytes).unwrap();
+    assert_eq!(records.len(), 5);
+    assert!(records.iter().all(|record| record.sequence.len() == 2));
+    let mut canonical = records
+        .into_iter()
+        .map(|record| {
+            let mut reverse = record.sequence.clone();
+            reverse.reverse();
+            for base in &mut reverse {
+                *base = match *base {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    other => panic!("invalid base {other}"),
+                };
+            }
+            if reverse < record.sequence {
+                reverse
+            } else {
+                record.sequence
+            }
+        })
+        .collect::<Vec<_>>();
+    canonical.sort();
+    assert_eq!(
+        canonical,
+        [b"AC", b"AG", b"CG", b"GA", b"TA"].map(|sequence| sequence.to_vec())
+    );
+}
+
+#[test]
 fn unitig_vertex_limit_matches_cpp_without_allocating_graph() {
     const MAX_VERTICES: usize = (u32::MAX - 1) as usize;
     validate_vertex_count(MAX_VERTICES - 1).unwrap();
