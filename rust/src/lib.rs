@@ -2,6 +2,7 @@ pub mod contig_output;
 pub mod differential_sort;
 pub mod driver;
 pub mod flat_hash;
+pub mod forward_lookup;
 pub mod idba;
 pub mod io;
 pub mod iterate;

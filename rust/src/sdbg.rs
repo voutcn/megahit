@@ -1,5 +1,6 @@
 use crate::MAX_K;
 use crate::flat_hash::FlatXxhMap;
+use crate::forward_lookup::ForwardLookup;
 use crate::rank_select::PackedRankSelect;
 use rayon::prelude::*;
 use std::ffi::OsString;
@@ -270,6 +271,7 @@ pub struct Sdbg {
     last_rank: PackedRankSelect<1, 2>,
     tip_rank: PackedRankSelect<1, 2, false>,
     w_rank: PackedRankSelect<4, 9>,
+    forward_lookup: Option<ForwardLookup>,
     backward_cache: Vec<u32>,
     prefix_lookup: Vec<(i64, i64)>,
     f: [i64; ALPHABET_SIZE + 2],
@@ -517,6 +519,7 @@ impl Sdbg {
         for index in 2..f.len() {
             f[index] += f[index - 1];
         }
+        let forward_lookup = ForwardLookup::new(&items);
         let mut graph = Self {
             meta,
             items,
@@ -526,6 +529,7 @@ impl Sdbg {
             last_rank,
             tip_rank,
             w_rank,
+            forward_lookup,
             backward_cache: Vec::new(),
             prefix_lookup,
             f,
@@ -1015,12 +1019,20 @@ impl Sdbg {
 
     #[inline(always)]
     fn rank_w(&self, w: u8, position: i64) -> i64 {
+        if position >= 0 && (position as u64) < self.size() && self.get_w(position as u64) == w {
+            if let Some(lookup) = &self.forward_lookup {
+                return i64::from(lookup.rank_w(position as usize));
+            }
+        }
         self.w_rank.rank(w, position)
     }
 
     #[inline(always)]
     fn select_last(&self, ranking: i64) -> u64 {
-        self.last_rank.select(1, ranking)
+        self.forward_lookup.as_ref().map_or_else(
+            || self.last_rank.select(1, ranking),
+            |lookup| lookup.select_last(ranking),
+        )
     }
 
     #[inline(always)]
@@ -1039,6 +1051,11 @@ impl Sdbg {
         self.last_rank.allocated_bytes()
             + self.tip_rank.allocated_bytes()
             + self.w_rank.allocated_bytes()
+            + self
+                .forward_lookup
+                .as_ref()
+                .map_or(0, ForwardLookup::allocated_bytes)
+            + self.backward_cache_bytes()
     }
 
     fn tip_char(&self, edge_id: u64, offset: usize) -> u8 {

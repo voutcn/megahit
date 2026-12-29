@@ -1,3 +1,4 @@
+use megahit::forward_lookup::ForwardLookup;
 use megahit::kmer_counter::{KmerCounterOptions, count};
 use megahit::rank_select::PackedRankSelect;
 use megahit::read_lib::SequenceLibCollection;
@@ -938,6 +939,66 @@ fn packed_rns_unaligned_tail_matches_expanded_oracle() {
         let w = (0..len).map(|index| (index % 9) as u8).collect::<Vec<_>>();
         check_packed_rns::<4, 9>(&w);
     }
+}
+
+#[test]
+fn forward_lookup_all_w_and_last_selection_match_packed_oracles() {
+    let items = [
+        SdbgItem::new(1, 1, 0, 1),
+        SdbgItem::new(0, 0, 0, 1),
+        SdbgItem::new(1, 0, 0, 1),
+        SdbgItem::new(8, 1, 0, 1),
+        SdbgItem::new(2, 1, 0, 1),
+        SdbgItem::new(1, 1, 0, 1),
+        SdbgItem::new(8, 0, 0, 1),
+        SdbgItem::new(0, 1, 0, 1),
+        SdbgItem::new(2, 0, 0, 1),
+    ];
+    let lookup = ForwardLookup::new(&items).unwrap();
+    assert_eq!(
+        (0..items.len())
+            .map(|position| lookup.rank_w(position))
+            .collect::<Vec<_>>(),
+        [1, 1, 2, 1, 1, 3, 2, 2, 2]
+    );
+    let last_words = [0b1011_1001_u64];
+    let packed_last = PackedRankSelect::<1, 2>::new(last_words.to_vec(), items.len());
+    for ranking in [-1, 0, 1, 2, 3, 4, 5, 99] {
+        assert_eq!(lookup.select_last(ranking), packed_last.select(1, ranking));
+    }
+    assert_eq!(lookup.allocated_bytes(), 9 * 4 + 5 * 4);
+
+    for w in 0..=8 {
+        let item = SdbgItem::new(w, 1, 0, 1);
+        let lookup = ForwardLookup::new(&[item]).unwrap();
+        assert_eq!(lookup.rank_w(0), 1);
+        assert_eq!(lookup.select_last(0), 0);
+        assert_eq!(lookup.select_last(1), u64::MAX);
+        assert_eq!(lookup.allocated_bytes(), 8);
+    }
+}
+
+#[test]
+fn forward_lookup_empty_and_partial_inputs_have_safe_bounds() {
+    let empty = ForwardLookup::new(&[]).unwrap();
+    assert_eq!(empty.allocated_bytes(), 0);
+    for ranking in [-1, 0, 1, i64::MAX] {
+        assert_eq!(empty.select_last(ranking), u64::MAX);
+    }
+    let no_last = ForwardLookup::new(&[SdbgItem::new(7, 0, 0, 1)]).unwrap();
+    assert_eq!(no_last.rank_w(0), 1);
+    for ranking in [-1, 0, 1] {
+        assert_eq!(no_last.select_last(ranking), u64::MAX);
+    }
+    assert!(Sdbg::supports_u32_edge_index(0));
+    assert!(Sdbg::supports_u32_edge_index(u32::MAX as u64 - 2));
+    assert!(!Sdbg::supports_u32_edge_index(u32::MAX as u64 - 1));
+    assert!(!Sdbg::supports_u32_edge_index(u32::MAX as u64));
+}
+
+#[test]
+fn forward_lookup_short_k_and_k255_navigation_matches_existing_oracles() {
+    packed_sdbg_navigation_boundaries();
 }
 
 #[test]
