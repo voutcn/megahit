@@ -1155,3 +1155,101 @@ fn suffixed_path(prefix: &Path, suffix: &str) -> PathBuf {
     path.push(suffix);
     PathBuf::from(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+    use std::fs;
+
+    #[test]
+    fn forward_lookup_disabled_matches_packed_fallback() {
+        const RECORDS: &str = "64080 0 0 2 1 0
+59715 0 8 1 0 0
+58618 0 10 1 0 0
+42254 0 12 1 0 0
+37945 0 14 1 0 0
+37865 0 16 1 0 0
+20708 0 18 1 0 0
+20389 0 20 1 0 0
+17299 0 22 1 0 0
+16020 0 24 1 0 0
+14654 0 26 1 0 0
+3663 0 28 1 0 0";
+        const DATA: &str = "2104000050fa100414041104140413041404130413041204120411041202";
+        let temp =
+            std::env::temp_dir().join(format!("megahit-forward-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir(&temp).unwrap();
+        let prefix = temp.join("graph");
+        let mut metadata =
+            String::from("k 9\nwords_per_tip_label 1\nnum_buckets 65536\nnum_files 1\n");
+        for line in RECORDS.lines() {
+            metadata.push_str(line);
+            metadata.push('\n');
+        }
+        let null = usize::MAX.to_string();
+        for _ in RECORDS.lines().count()..65_536 {
+            writeln!(metadata, "{null} {null} 0 0 0 0").unwrap();
+        }
+        fs::write(suffixed_path(&prefix, ".sdbg_info"), metadata).unwrap();
+        fs::write(
+            suffixed_path(&prefix, ".sdbg.0"),
+            DATA.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let mut graph = Sdbg::load_from_file(&prefix).unwrap();
+        let backward_bytes = graph.backward_cache_bytes();
+        let ranks = (0..graph.size())
+            .flat_map(|position| {
+                let graph = &graph;
+                (0..=8).map(move |w| graph.rank_w(w, position as i64))
+            })
+            .collect::<Vec<_>>();
+        let last = (-1..=16)
+            .map(|ranking| graph.select_last(ranking))
+            .collect::<Vec<_>>();
+        let navigation = (0..graph.size())
+            .map(|edge| {
+                (
+                    graph.next_simple_path_edge(edge),
+                    graph.prev_simple_path_edge(edge),
+                    graph.reverse_complement(edge),
+                    graph.forward(edge),
+                    graph.backward(edge),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        graph.forward_lookup = None;
+        let fallback_ranks = (0..graph.size())
+            .flat_map(|position| {
+                let graph = &graph;
+                (0..=8).map(move |w| graph.rank_w(w, position as i64))
+            })
+            .collect::<Vec<_>>();
+        let fallback_last = (-1..=16)
+            .map(|ranking| graph.select_last(ranking))
+            .collect::<Vec<_>>();
+        let fallback_navigation = (0..graph.size())
+            .map(|edge| {
+                (
+                    graph.next_simple_path_edge(edge),
+                    graph.prev_simple_path_edge(edge),
+                    graph.reverse_complement(edge),
+                    graph.forward(edge),
+                    graph.backward(edge),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fallback_ranks, ranks);
+        assert_eq!(fallback_last, last);
+        assert_eq!(fallback_navigation, navigation);
+        assert_eq!(graph.backward_cache_bytes(), backward_bytes);
+        let _ = fs::remove_dir_all(&temp);
+    }
+}

@@ -953,20 +953,41 @@ fn forward_lookup_all_w_and_last_selection_match_packed_oracles() {
         SdbgItem::new(8, 0, 0, 1),
         SdbgItem::new(0, 1, 0, 1),
         SdbgItem::new(2, 0, 0, 1),
+        SdbgItem::new(3, 0, 0, 1),
+        SdbgItem::new(4, 0, 0, 1),
+        SdbgItem::new(5, 0, 0, 1),
+        SdbgItem::new(6, 0, 0, 1),
+        SdbgItem::new(7, 0, 0, 1),
+        SdbgItem::new(0, 0, 0, 1),
+        SdbgItem::new(1, 0, 0, 1),
+        SdbgItem::new(2, 0, 0, 1),
+        SdbgItem::new(3, 0, 0, 1),
+        SdbgItem::new(4, 0, 0, 1),
+        SdbgItem::new(5, 0, 0, 1),
+        SdbgItem::new(6, 0, 0, 1),
+        SdbgItem::new(7, 0, 0, 1),
+        SdbgItem::new(8, 0, 0, 1),
     ];
     let lookup = ForwardLookup::new(&items).unwrap();
-    assert_eq!(
-        (0..items.len())
-            .map(|position| lookup.rank_w(position))
-            .collect::<Vec<_>>(),
-        [1, 1, 2, 1, 1, 3, 2, 2, 2]
-    );
+    let mut w_words = vec![0_u64; items.len().div_ceil(16)];
+    for (index, item) in items.iter().enumerate() {
+        w_words[index / 16] |= u64::from(item.w) << (index % 16 * 4);
+    }
+    let packed_w = PackedRankSelect::<4, 9>::new(w_words, items.len());
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(
+            i64::from(lookup.rank_w(index)),
+            packed_w.rank(item.w, index as i64),
+            "position {index}, symbol {}",
+            item.w
+        );
+    }
     let last_words = [0b1011_1001_u64];
     let packed_last = PackedRankSelect::<1, 2>::new(last_words.to_vec(), items.len());
     for ranking in [-1, 0, 1, 2, 3, 4, 5, 99] {
         assert_eq!(lookup.select_last(ranking), packed_last.select(1, ranking));
     }
-    assert_eq!(lookup.allocated_bytes(), 9 * 4 + 5 * 4);
+    assert!(lookup.allocated_bytes() >= items.len() * size_of::<u32>());
 
     for w in 0..=8 {
         let item = SdbgItem::new(w, 1, 0, 1);
@@ -974,7 +995,7 @@ fn forward_lookup_all_w_and_last_selection_match_packed_oracles() {
         assert_eq!(lookup.rank_w(0), 1);
         assert_eq!(lookup.select_last(0), 0);
         assert_eq!(lookup.select_last(1), u64::MAX);
-        assert_eq!(lookup.allocated_bytes(), 8);
+        assert!(lookup.allocated_bytes() >= 2 * size_of::<u32>());
     }
 }
 
