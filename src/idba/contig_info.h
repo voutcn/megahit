@@ -19,9 +19,6 @@
 #include <ostream>
 #include <string>
 
-typedef uint32_t SequenceCountUnitType;
-typedef std::vector<SequenceCountUnitType> SequenceCount;
-
 class ContigBuilder;
 
 /**
@@ -43,7 +40,6 @@ class ContigInfo {
     out_edges_ = contig_info.out_edges_;
     kmer_count_ = contig_info.kmer_count_;
     kmer_size_ = contig_info.kmer_size_;
-    counts_ = contig_info.counts_;
   }
 
   const ContigInfo &operator=(const ContigInfo &contig_info) {
@@ -51,13 +47,11 @@ class ContigInfo {
     out_edges_ = contig_info.out_edges_;
     kmer_count_ = contig_info.kmer_count_;
     kmer_size_ = contig_info.kmer_size_;
-    counts_ = contig_info.counts_;
     return *this;
   }
 
   const ContigInfo &ReverseComplement() {
     std::swap(in_edges_, out_edges_);
-    std::reverse(counts_.begin(), counts_.end());
     return *this;
   }
 
@@ -73,16 +67,12 @@ class ContigInfo {
   uint32_t kmer_count() const { return kmer_count_; }
   void set_kmer_count(uint32_t kmer_count) { kmer_count_ = kmer_count; }
 
-  const SequenceCount &counts() const { return counts_; }
-  void set_counts(const SequenceCount &counts) { counts_ = counts; }
-
   void swap(ContigInfo &contig_info) {
     if (this != &contig_info) {
       std::swap(in_edges_, contig_info.in_edges_);
       std::swap(out_edges_, contig_info.out_edges_);
       std::swap(kmer_size_, contig_info.kmer_size_);
       std::swap(kmer_count_, contig_info.kmer_count_);
-      counts_.swap(contig_info.counts_);
     }
   }
 
@@ -91,7 +81,6 @@ class ContigInfo {
     out_edges_ = 0;
     kmer_size_ = 0;
     kmer_count_ = 0;
-    counts_.clear();
   }
 
  private:
@@ -99,7 +88,6 @@ class ContigInfo {
   BitEdges out_edges_;
   uint16_t kmer_size_;
   uint32_t kmer_count_;
-  SequenceCount counts_;
 };
 
 namespace std {

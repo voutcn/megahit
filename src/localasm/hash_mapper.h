@@ -42,8 +42,13 @@ struct MappingRecord {
 
 class HashMapper {
  public:
-  using TKmer = Kmer<2, uint32_t>;
-  using TMapper = phmap::flat_hash_map<TKmer, uint64_t, KmerHash>;
+  // a seed of at most 32 bases, the last one in the lowest bits
+  using TSeed = uint64_t;
+  // phmap mixes the bits of the hash by itself
+  struct SeedHash {
+    size_t operator()(TSeed seed) const { return seed; }
+  };
+  using TMapper = phmap::flat_hash_map<TSeed, uint64_t, SeedHash>;
 
   void LoadAndBuild(const std::string &contig_file, int32_t min_len,
                     int32_t seed_kmer_size, int32_t sparsity);

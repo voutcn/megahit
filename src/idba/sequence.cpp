@@ -8,6 +8,7 @@
 
 #include "idba/sequence.h"
 
+#include <algorithm>
 #include <istream>
 #include <ostream>
 #include <stdexcept>
@@ -103,7 +104,16 @@ bool Sequence::IsPalindrome() const {
 
 IdbaKmer Sequence::GetIdbaKmer(uint32_t offset, uint32_t kmer_size) const {
   IdbaKmer kmer(kmer_size);
-  for (unsigned i = 0; i < kmer_size; ++i) kmer.set_base(i, bases_[offset + i]);
+  const char *bases = bases_.data() + offset;
+  for (unsigned i = 0; i < kmer_size; i += 32) {
+    // fill a word in a register: writing base by base to memory is slow
+    const unsigned n = std::min(kmer_size - i, 32u);
+    uint64_t word = 0;
+    for (unsigned j = 0; j < n; ++j) {
+      word |= uint64_t(bases[i + j] & 3) << (j << 1);
+    }
+    kmer.set_word(i >> 5, word);
+  }
   return kmer;
 }
 

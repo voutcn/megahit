@@ -89,16 +89,7 @@ class ContigGraphVertex {
     return 1.0 * contig_info_.kmer_count() / (contig_size() - kmer_size() + 1);
   }
 
-  const SequenceCount &counts() const { return contig_info_.counts(); }
-  void set_counts(const SequenceCount &counts) {
-    contig_info_.set_counts(counts);
-  }
-
   char get_base(uint32_t index) const { return contig_[index]; }
-
-  SequenceCountUnitType get_count(uint32_t index) const {
-    return contig_info_.counts()[index];
-  }
 
   void swap(ContigGraphVertex &x) {
     if (this != &x) {
@@ -215,25 +206,9 @@ class ContigGraphVertexAdaptor {
     return !is_reverse_ ? vertex_->out_edges() : vertex_->in_edges();
   }
 
-  SequenceCount counts() {
-    if (!is_reverse_)
-      return vertex_->counts();
-    else {
-      SequenceCount counts = vertex_->counts();
-      std::reverse(counts.begin(), counts.end());
-      return counts;
-    }
-  }
-
   char get_base(uint32_t index) const {
     return (!is_reverse_) ? vertex_->get_base(index)
                           : 3 - vertex_->get_base(contig_size() - 1 - index);
-  }
-
-  SequenceCountUnitType get_count(uint32_t index) const {
-    return (!is_reverse_)
-               ? vertex_->get_count(index)
-               : vertex_->get_count(vertex_->counts().size() - 1 - index);
   }
 
   IdbaKmer begin_kmer(int kmer_size) const {
