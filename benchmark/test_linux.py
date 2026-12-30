@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -887,7 +888,76 @@ class PrePushOrchestrationTests(unittest.TestCase):
             self.assertEqual(status_out, "", f"tracked/untracked pollution: {status_out}")
 
 
+    @unittest.skipUnless(
+        platform.system() == "Darwin" and platform.machine() == "arm64",
+        "Apple Silicon host preflight behavior",
+    )
+    def test_apple_silicon_missing_homebrew_deps_fails_early_before_build_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._make_fixture(tmp)
+            empty_prefix = Path(tmp) / "empty-homebrew"
+            empty_prefix.mkdir()
+            completed = self._run_pre_push(
+                fixture, [], {"HOMEBREW_PREFIX": str(empty_prefix)}
+            )
+            self.assertNotEqual(completed.returncode, 0)
+            combined = completed.stderr + completed.stdout
+            self.assertIn("brew install llvm libomp", combined)
+            self.assertIn("libomp", combined)
+            self.assertIn(str(empty_prefix), combined)
+            commands = self._logged_commands(fixture[2])
+            self.assertFalse(any(cmd and cmd[0] == "cmake" for cmd in commands), commands)
+            self.assertFalse(any(cmd and cmd[0] == "cargo" for cmd in commands), commands)
+            summaries = list(
+                (fixture[0] / "build/pre-push").glob("*/summary.json")
+            )
+            self.assertEqual(len(summaries), 1)
+            self.assertEqual(json.loads(summaries[0].read_text())["status"], "failed")
+
+    @unittest.skipUnless(
+        platform.system() == "Darwin" and platform.machine() == "arm64",
+        "Apple Silicon host preflight behavior",
+    )
+    def test_apple_silicon_custom_homebrew_prefix_is_honored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._make_fixture(tmp)
+            prefix = Path(tmp) / "custom-brew"
+            (prefix / "opt/llvm/bin").mkdir(parents=True)
+            for compiler in ("clang", "clang++"):
+                path = prefix / "opt/llvm/bin" / compiler
+                path.write_text("#!/bin/sh\n")
+                path.chmod(0o755)
+            (prefix / "opt/libomp/lib").mkdir(parents=True)
+            (prefix / "opt/libomp/lib/libomp.dylib").write_bytes(b"dylib")
+            (prefix / "opt/libomp/include").mkdir(parents=True)
+            completed = self._run_pre_push(
+                fixture, [], {"HOMEBREW_PREFIX": str(prefix)}
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            commands = self._logged_commands(fixture[2])
+            configure = [c for c in commands if c[:1] == ["cmake"] and "-S" in c][-1]
+            self.assertIn(
+                f"-DCMAKE_C_COMPILER={prefix}/opt/llvm/bin/clang", configure
+            )
+            self.assertIn(
+                f"-DCMAKE_CXX_COMPILER={prefix}/opt/llvm/bin/clang++", configure
+            )
+            self.assertIn(
+                f"-DCMAKE_CXX_FLAGS=-I{prefix}/opt/libomp/include -mcpu=native",
+                configure,
+            )
+
+
 class PrePushDocumentationTests(unittest.TestCase):
+    def test_preparation_and_apple_fallback_wording_matches_behavior(self):
+        root = Path(__file__).resolve().parent.parent
+        bench = (root / "benchmark/README.md").read_text()
+        self.assertNotIn("repairs only derived decompressed references", bench)
+        self.assertIn("deterministically rewrites the derived FASTQ", bench)
+        self.assertIn("`extended_provenance.json`", bench)
+        self.assertIn("brew install llvm libomp", bench)
+        self.assertNotIn("on Linux or non-Homebrew hosts", bench)
+
     def test_pre_push_commands_scope_cleanliness_and_logs_documented(self):
         root = Path(__file__).resolve().parent.parent
         readmes = (root / "README.md").read_text(), (root / "benchmark/README.md").read_text()

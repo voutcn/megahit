@@ -1391,6 +1391,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn indexed_map_executes_partitions_concurrently_on_distinct_threads() {
+        use std::collections::HashSet;
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let activity = ParallelActivity::default();
+        let state = std::sync::Arc::new((
+            Mutex::new(Vec::<std::thread::ThreadId>::new()),
+            Condvar::new(),
+        ));
+        let shared = std::sync::Arc::clone(&state);
+        let results = indexed_map(Some(&pool), &activity, 4, move |index| {
+            let (lock, cvar) = &*shared;
+            let mut ids = lock.lock().unwrap();
+            ids.push(std::thread::current().id());
+            cvar.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ids.len() < 4 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "partitions did not overlap concurrently: got {} threads",
+                    ids.len()
+                );
+                let (next_ids, timeout) = cvar.wait_timeout(ids, remaining).unwrap();
+                ids = next_ids;
+                assert!(
+                    !timeout.timed_out() || ids.len() >= 4,
+                    "timed out waiting for concurrent partitions"
+                );
+            }
+            drop(ids);
+            Ok(index)
+        })
+        .unwrap();
+        assert_eq!(results, vec![0, 1, 2, 3]);
+        assert_eq!(activity.peak(), 4);
+        let (lock, _) = &*state;
+        let ids = lock.lock().unwrap();
+        let distinct: HashSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), 4);
+    }
+
+    #[test]
     fn packed_bucket_scan_matches_full_kmer_oracle() {
         let input = PackedSequenceInput::from_records(
             (0..4)

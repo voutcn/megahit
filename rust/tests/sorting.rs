@@ -564,7 +564,6 @@ fn read2sdbg_k1_supports_zero_length_nodes_and_empty_input() {
     };
     let counts = count_read_buckets(&options).unwrap();
     assert!(counts.bucket_sizes.iter().sum::<usize>() > 0);
-    assert!(counts.parallel_workers > 1);
     run_read(&options).unwrap();
 
     let empty_library = temp.path("k1-empty-library");

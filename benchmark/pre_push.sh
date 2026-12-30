@@ -146,22 +146,39 @@ def cpp_configure_command(build_dir):
         "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG",
     ]
     if platform.system() == "Darwin" and platform.machine() == "arm64":
-        clang = Path("/opt/homebrew/opt/llvm/bin/clang")
-        clangxx = Path("/opt/homebrew/opt/llvm/bin/clang++")
-        libomp_lib = Path("/opt/homebrew/opt/libomp/lib/libomp.dylib")
-        libomp_include = Path("/opt/homebrew/opt/libomp/include")
-        if clang.is_file() and clangxx.is_file() and libomp_lib.is_file() and libomp_include.is_dir():
-            cmd.extend([
-                "-DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang",
-                "-DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++",
-                "-DCMAKE_CXX_FLAGS=-I/opt/homebrew/opt/libomp/include -mcpu=native",
-                "-DCMAKE_EXE_LINKER_FLAGS=-L/opt/homebrew/opt/libomp/lib -Wl,-rpath,/opt/homebrew/opt/libomp/lib",
-                "-DOpenMP_CXX_FLAGS=-Xpreprocessor -fopenmp",
-                "-DOpenMP_CXX_LIB_NAMES=omp",
-                "-DOpenMP_omp_LIBRARY=/opt/homebrew/opt/libomp/lib/libomp.dylib",
-            ])
-            return cmd
-        cmd.append("-DCMAKE_CXX_FLAGS=-mcpu=native")
+        prefix = Path(os.environ.get("HOMEBREW_PREFIX", "/opt/homebrew"))
+        llvm_prefix = prefix / "opt/llvm"
+        libomp_prefix = prefix / "opt/libomp"
+        clang = llvm_prefix / "bin/clang"
+        clangxx = llvm_prefix / "bin/clang++"
+        libomp_lib = libomp_prefix / "lib/libomp.dylib"
+        libomp_include = libomp_prefix / "include"
+        missing = [
+            str(path)
+            for path, present in (
+                (clang, clang.is_file()),
+                (clangxx, clangxx.is_file()),
+                (libomp_lib, libomp_lib.is_file()),
+                (libomp_include, libomp_include.is_dir()),
+            )
+            if not present
+        ]
+        if missing:
+            raise StepError(
+                "Apple Silicon pre-push C++ build requires the tested Homebrew LLVM and "
+                "libomp setup (missing: " + ", ".join(missing) + "). Install them with "
+                "`brew install llvm libomp` or set HOMEBREW_PREFIX to an existing Homebrew "
+                "installation; refusing an untested OpenMP-less fallback."
+            )
+        cmd.extend([
+            f"-DCMAKE_C_COMPILER={clang}",
+            f"-DCMAKE_CXX_COMPILER={clangxx}",
+            f"-DCMAKE_CXX_FLAGS=-I{libomp_include} -mcpu=native",
+            f"-DCMAKE_EXE_LINKER_FLAGS=-L{libomp_prefix}/lib -Wl,-rpath,{libomp_prefix}/lib",
+            "-DOpenMP_CXX_FLAGS=-Xpreprocessor -fopenmp",
+            "-DOpenMP_CXX_LIB_NAMES=omp",
+            f"-DOpenMP_omp_LIBRARY={libomp_lib}",
+        ])
         return cmd
     cmd.append("-DCMAKE_CXX_FLAGS=-march=native")
     return cmd
@@ -278,6 +295,9 @@ def main():
         policy_log.write_text("artifact policy passed\n")
         summary["artifact_policy"] = {"passed": True, "log": str(policy_log)}
 
+        cpp_dir = run_root / "cpp-release"
+        cpp_configure = cpp_configure_command(cpp_dir)
+
         if args.full:
             clean_acceptance_state()
             run_step("prepare-original-datasets", [sys.executable, "benchmark/benchmark.py", "prepare"])
@@ -299,10 +319,9 @@ def main():
              "-t", ".", "-p", "test_*.py", "-v"],
         )
 
-        cpp_dir = run_root / "cpp-release"
         test_data_link = run_root / "test_data"
         os.symlink(ROOT / "test_data", test_data_link)
-        run_step("cmake-configure-native", cpp_configure_command(cpp_dir))
+        run_step("cmake-configure-native", cpp_configure)
         flags_file = cpp_dir / "CMakeFiles/megahit_core.dir/flags.make"
         if not flags_file.is_file():
             raise StepError(f"missing CMake flags file: {flags_file}")
