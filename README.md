@@ -1,288 +1,259 @@
-MEGAHIT
-=======
+# MEGAHIT Rust
 
-[![BioConda Install](https://img.shields.io/conda/dn/bioconda/megahit.svg?style=flat-square&label=BioConda%20install)](https://anaconda.org/bioconda/megahit)
-[![Downloads](https://img.shields.io/github/downloads/voutcn/megahit/total?style=flat-square)](https://github.com/voutcn/megahit/releases)
-[![Build Status](https://img.shields.io/travis/voutcn/megahit?style=flat-square)](https://travis-ci.org/voutcn/megahit)
-[![codecov](https://img.shields.io/codecov/c/github/voutcn/megahit?style=flat-square)](https://codecov.io/gh/voutcn/megahit)
+MEGAHIT Rust is a native Rust implementation of the MEGAHIT de Bruijn graph
+assembler for metagenomic and single-genome short-read assembly. It provides
+two native executables, `megahit` and `megahit_core`, without a Python or C++
+runtime dependency.
 
-MEGAHIT is an ultra-fast and memory-efficient NGS assembler. It is optimized for metagenomes, but also works well on generic single genome assembly (small or mammalian size) and single-cell assembly.
+See [RUST.md](RUST.md) for the implementation architecture, packed data formats,
+parallelism, memory behavior, checkpointing, and validation design.
 
-Installation
----------------
+## Requirements
 
-### Conda
-```sh
-conda install -c bioconda megahit
-```
+- Rust toolchain 1.100 or newer; this branch is tested with Rust/Cargo 1.100.1.
+- A C linker (`cc`), such as Xcode Command Line Tools on macOS or GCC on Linux.
+- The `gzip` and `bzip2` executables on `PATH` for compressed input.
+- Docker only for container builds and Linux/QUAST validation.
 
-### Guix
-```sh
-guix install megahit
-```
+## Installation
 
-### Pre-built binaries for x86_64 Linux
+Clone this branch and install both binaries with the locked dependency graph:
 
 ```sh
-wget https://github.com/voutcn/megahit/releases/download/v1.2.9/MEGAHIT-1.2.9-Linux-x86_64-static.tar.gz
-tar zvxf MEGAHIT-1.2.9-Linux-x86_64-static.tar.gz
-cd MEGAHIT-1.2.9-Linux-x86_64-static/bin/
-./megahit --test  # run on a toy dataset
-./megahit -1 MY_PE_READ_1.fq.gz -2 MY_PE_READ_2.fq.gz -o MY_OUTPUT_DIR
-```
-
-### Pre-built docker image
-``` sh
-# in the directory with the input reads
-docker run -v $(pwd):/workspace -w /workspace --user $(id -u):$(id -g) vout/megahit \
-  -1 MY_PE_READ_1.fq.gz -2 MY_PE_READ_2.fq.gz -o MY_OUTPUT_DIR
-```
-
-### Building from source
-
-#### Prerequisites
-
--   For building: zlib, cmake &gt;= 2.8, g++ &gt;= 4.8.4
--   For running: gzip and bzip2
-
-```sh
-git clone https://github.com/voutcn/megahit.git
+git clone --branch megahit-rust --single-branch https://github.com/voutcn/megahit.git
 cd megahit
-git submodule update --init
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release  # add -DCMAKE_INSTALL_PREFIX=MY_PREFIX if needed
-make -j4
-make simple_test  # will test MEGAHIT with a toy dataset
-# make install if needed
+cargo install --path rust --locked
 ```
 
-Native Rust implementation
---------------------------
-
-This branch also provides a native Rust implementation in `rust/`, consisting of
-two sibling binaries built from one Cargo crate: the `megahit` driver and the
-`megahit_core` core. The original C++ driver and CMake build above are unchanged
-and remain available. The instructions below are specific to native Rust.
-
-### Prerequisites for native Rust
-
--   Rust toolchain 1.100 or newer (the project and Linux image use Rust/Cargo
-    1.100.1; `rustup toolchain install 1.100.1` installs it with rustup).
--   A C linker (`cc`, e.g. Xcode Command Line Tools on macOS or `gcc` on Linux).
--   For compressed input, the `gzip` and `bzip2` command-line programs on `PATH`.
-
-### Locked Cargo installation
-
-Install the locked dependency graph so both binaries are placed together in the
-same `bin` directory:
+The default installation places both executables in `~/.cargo/bin`. To select a
+different prefix:
 
 ```sh
-# installs megahit and megahit_core together into ~/.cargo/bin
-cargo install --path rust --locked
-
-# or install into a custom prefix (binaries in PREFIX/bin):
 cargo install --path rust --root /opt/megahit --locked
 ```
 
-`--locked` requires Cargo to build with the exact versions in `rust/Cargo.lock`.
-`megahit` locates `megahit_core` next to its own executable, so the two binaries
-must always be deployed together in the same directory; do not copy `megahit`
-alone to another directory. Check an installation with:
+`megahit` locates `megahit_core` next to its own executable. Deploy both sibling
+binaries in the same directory and keep that directory on `PATH`.
+
+Verify the installation:
 
 ```sh
 megahit_core dumpversion
 megahit --test -t 2 -o /tmp/megahit-rust-test
 ```
 
-### Building from source: native vs portable
+### Optimized and portable builds
 
-Release settings in `rust/Cargo.toml` already enable `opt-level = 3`, thin LTO,
-and one code-generation unit. `--locked` is used for reproducible builds.
-
-For a **native** build tuned to the build machine's CPU:
+Release builds use `opt-level = 3`, thin LTO, and one code-generation unit.
+Build for the local CPU with:
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo build \
   --manifest-path rust/Cargo.toml --release --bins --locked
-# binaries: rust/target/release/megahit and rust/target/release/megahit_core
 ```
 
-For a **portable** build without host-specific CPU instruction tuning (suitable
-for copying to other machines with the same OS and CPU architecture), omit
-`-C target-cpu=native`:
+The binaries are written to `rust/target/release/`. For a portable build for
+the same operating system and architecture, omit host-specific CPU targeting:
 
 ```sh
 cargo build --manifest-path rust/Cargo.toml --release --bins --locked
 ```
 
-For a native Cargo install add `RUSTFLAGS="-C target-cpu=native"` before
-`cargo install --path rust --locked`; omit it for a portable install. A binary
-built with `-C target-cpu=native` may use instructions not present on older CPUs.
+The same rule applies to installation: prefix `cargo install` with
+`RUSTFLAGS="-C target-cpu=native"` for a locally optimized binary. Native CPU
+instructions can make that binary unsuitable for older processors.
 
-### Basic and advanced usage for native Rust
+## Usage
 
 ```sh
-# paired-end library (plain, .gz, and .bz2 inputs supported)
+# paired-end reads
 megahit -1 pe_1.fq.gz -2 pe_2.fq.gz -o out
 
-# interleaved paired-end library
+# interleaved paired-end reads
 megahit --12 interleaved.fq.gz -o out
 
-# single-end reads and multiple/mixed libraries
+# single-end and mixed libraries
 megahit -r se_1.fq.gz,se_2.fq.bz2 -o out
 megahit -1 a1.fq,b1.fq -2 a2.fq,b2.fq -r se1.fq -o out
 
-# k-list, memory budget, memory mode, and CPU threads
+# explicit k-list, memory allowance, memory mode, and threads
 megahit -1 pe_1.fq.gz -2 pe_2.fq.gz -o out \
   --k-list 21,29,39,59,79,99,119 \
   -m 68719476736 --mem-flag 2 --min-count 2 --min-contig-len 200 -t 24
 
-# resume an interrupted run from the last available checkpoint
+# resume an interrupted run
 megahit --continue -o out
 ```
 
-Final contigs are written to `final.contigs.fa` inside the output directory (`-o`).
-Options relevant to native Rust:
+The final assembly is `out/final.contigs.fa`. Run `megahit -h` for all options.
+Frequently used options include:
 
--   `--k-list`: comma-separated k-mer sizes (default `21,29,39,59,79,99,119,141`);
-    alternatively `--k-min`, `--k-max`, and `--k-step` can define the iteration.
--   `-m`/`--memory`: memory budget in bytes, or a fraction below 1 of available
-    memory (default `0.9`). `--mem-flag` selects the SdBG builder memory mode.
--   `-t`/`--num-cpu-threads`: number of CPU threads (defaults to logical CPUs).
--   `--min-count` (minimum k-mer multiplicity filter, default 2) and
-    `--min-contig-len` (minimum output contig length, default 200).
--   `--presets meta-large` or `--presets meta-sensitive` for complex metagenomes.
--   `--continue -o out`: resumes from `out` using saved `out/options.json` and
-    checkpoint log `out/checkpoints.txt`. It falls back to a normal run only
-    when `out/options.json` is missing. If `out/options.json` exists but
-    `out/checkpoints.txt` does not, the saved options are loaded and the
-    checkpoint log starts empty; use a fresh `-o` for a clean re-run.
--   `--test`: assembles the bundled toy dataset; `--tmp-dir DIR` sets a scratch
-    directory; `-f` allows an existing output directory.
+- `--k-list`: comma-separated odd k values in 15–255 with adjacent differences
+  at most 28. The default is `21,29,39,59,79,99,119,141`; `--k-min`, `--k-max`,
+  and `--k-step` provide an alternative.
+- `-m`/`--memory`: absolute bytes, or a fraction below 1 of available memory;
+  the default is `0.9`. `--mem-flag` selects the graph builder memory mode.
+- `-t`/`--num-cpu-threads`: worker threads, defaulting to logical CPUs.
+- `--min-count`: minimum k-mer multiplicity, default 2.
+- `--min-contig-len`: minimum emitted contig length, default 200.
+- `--presets meta-large` and `--presets meta-sensitive`: metagenome presets.
+- `--kmin-1pass`: one-pass construction of the first graph.
+- `--tmp-dir DIR`: scratch parent; `--keep-tmp-files` retains intermediates.
+- `--continue`: load saved options and resume completed checkpoints.
+- `-f`: permit an existing output directory.
 
-#### Compressed input handling vs the C++ driver
+Continuation reads `out/options.json` and `out/checkpoints.txt`. It falls back
+to a normal run only when `out/options.json` is missing. If
+`out/options.json` exists but `out/checkpoints.txt` does not, saved options are
+loaded and the checkpoint log starts empty.
 
-Native Rust streams gzip/bzip2 input directly: it sniffs the leading bytes to
-recognize gzip (`1f 8b`) or bzip2 (`BZh`), runs `gzip -dc` or `bzip2 -dc` as a
-child process, and reads the decompressor's piped stdout without writing named
-pipes or decompressed files to disk. By contrast, the original C++ Python driver
-uses named pipes (FIFOs created with `os.mkfifo`) for compressed inputs under
-`tmp` or `--tmp-dir`, which requires a filesystem supporting FIFOs. Native Rust
-still needs `gzip` and `bzip2` executables installed for compressed input.
+Plain, gzip, and bzip2 FASTA/FASTQ files are supported. Compressed input is
+recognized by its signature and streamed through `gzip -dc` or `bzip2 -dc`;
+there is no decompressed temporary copy or named-pipe requirement.
 
-### Docker usage with native Rust
+## Docker
 
-`benchmark/Dockerfile.linux` builds a reproducible Linux image from a
-digest-pinned official Rust 1.100.1 image, installing distribution build/runtime
-packages and running `cargo install --locked` so `/opt/megahit/bin` contains both
-`megahit` and `megahit_core`:
+The supplied recipe installs both binaries under `/opt/megahit/bin` from a
+pinned official Rust image:
 
 ```sh
 docker build --platform linux/arm64 -f benchmark/Dockerfile.linux \
   -t megahit-linux:local .
-# note: pass `megahit ...` as the container command (overrides the default CMD)
+
 docker run --rm --platform linux/arm64 megahit-linux:local \
   megahit --test -t 2 -o /tmp/megahit-smoke
 
-# mount reads/workspace and write output into /workspace
+# Reads and outputs are in the mounted working directory.
 docker run --rm -v "$(pwd):/workspace" -w /workspace megahit-linux:local \
   megahit -1 MY_PE_READ_1.fq.gz -2 MY_PE_READ_2.fq.gz -o /workspace/out
 ```
 
-Only native `linux/arm64` has been verified by this branch's Linux checks.
+Native `linux/arm64` and macOS ARM64 have been exercised. Linux AMD64 and other
+architectures remain unverified.
 
-### Native Rust tests, tools, and dataset preparation
+## Byte-identical evidence
 
-Run from the repository root:
+### Native E. coli and yeast
+
+Source `fea4a3f21020be5834b1f1e3b600827e346fa1b4` was tested against the
+accepted native C++ oracle on an Apple M3 Ultra. Three fresh Rust runs per
+dataset matched all three accepted C++ `final.contigs.fa` and `quast/report.tsv`
+files byte-for-byte. Sixty-eight intermediates were compared per run: stable
+files bytewise, and `.local.fa`/`.bubble_seq.fa` as complete decoded record
+multisets including duplicates.
+
+| Dataset | Final FASTA SHA256 | QUAST TSV SHA256 |
+|---|---|---|
+| E. coli `ERR008613` | `3b06868cc3a91e17eeb1007fccef1e3604b3b75fd2db56f8428fe9e422567d74` | `126e354bac2920c3747d89d1fb1c685099204bff0b3a249dc95d8038b664e28b` |
+| Yeast `ERR1938683` | `c01989b8431daba80ce92e17b3f27032c7079039bfa2fa6fbbcdcc9fdd2f1a33` | `3a5845c318bfc1be2afd35bd4b731406a3b03676eb9a74f715b982052a7b2848` |
+
+The local, Git-ignored report is
+`benchmark/results/docs-native-fea4a3f/REPORT.md`.
+
+### Extended Linux/macOS acceptance
+
+For each additional GAGE-B dataset, the Linux C++ oracle, two fresh Linux Rust
+runs, and two fresh macOS Rust runs produced identical final FASTA and QUAST
+TSV bytes. Four comparisons per dataset each covered 68 intermediates under the
+same stable-byte/record-multiset policy. These results were produced on source
+`fea4a3f21020be5834b1f1e3b600827e346fa1b4` with 24 threads, a 64 GiB memory
+cap, `--mem-flag 2`, `--min-count 2`, `--min-contig-len 200`, and k-list
+`21,29,39,59,79,99,119`.
+
+| Dataset | Final FASTA SHA256 | QUAST TSV SHA256 |
+|---|---|---|
+| *Staphylococcus aureus* USA300_TCH1516 | `8dbfc39533d96aaf2eef0dbd84338ff6e2971beb8acb0719a3c38619ec7f944b` | `6f518c9911a63b018ad378410f57af27133435d54a7cae14fc48e9b32d086291` |
+| *Rhodobacter sphaeroides* 2.4.1 | `f501aebf07842567723672980684914871f5267cbd9fa03b240156b41cd08826` | `a2a76cb7ac77798454abf71727c6c561a1562ca5b23117ce4fead4cd473ae361` |
+
+The local, Git-ignored report is
+`benchmark/results/pre-push-fea4a3f21020-1798609023220053000/REPORT.md`.
+
+## Performance benchmark
+
+The native comparison uses an Apple M3 Ultra with 32 physical cores and 512 GiB
+RAM, Rust/Cargo 1.100.1, `RUSTFLAGS="-C target-cpu=native"`, thin LTO, and one
+code-generation unit. The C++ oracle uses `-O3 -DNDEBUG -mcpu=apple-m3`. All
+runs use 64 GiB with `--mem-flag 2`, fixed inputs and environment, and sequential
+execution. Wall time and Peak RSS are measured with `/usr/bin/time -l`; each
+distribution contains three fresh runs. `Rust/C++` is the ratio of median wall
+times, so lower values are faster.
+
+| Dataset | Threads | Rust wall median (range), s | C++ wall median (range), s | Rust/C++ | Rust Peak RSS median (GiB) | C++ Peak RSS median (GiB) |
+|---|---:|---|---|---:|---:|---:|---:|
+| E. coli `ERR008613` | 24 | 131.74 (131.65–133.17) | 158.16 (156.01–159.56) | 0.832954 | 9.42 | 9.23 |
+| Yeast `ERR1938683` | 32 | 64.75 (64.10–65.05) | 82.08 (80.62–82.19) | 0.788865 | 3.86 | 3.58 |
+
+The extended correctness acceptance also records timing on native Linux ARM64.
+The table below compares the Linux C++ oracle with the median of two fresh Linux
+Rust runs; these smaller GAGE-B datasets are correctness tests, not evidence for
+a general speed claim.
+
+| Dataset | Linux C++ wall (s) | Linux Rust median wall (s) | Rust/C++ |
+|---|---:|---:|---:|
+| *S. aureus* | 19.01 | 34.665 | 1.824 |
+| *R. sphaeroides* | 55.25 | 57.355 | 1.038 |
+
+The requested 2× performance target remains **unmet**. The reported values are
+measurements for these source revisions, inputs, and settings, not a guarantee
+for other workloads.
+
+## Development and reproduction
+
+Run the Rust and Python suites:
 
 ```sh
+cargo fmt --manifest-path rust/Cargo.toml -- --check
 cargo test --manifest-path rust/Cargo.toml --locked
 python3 -m unittest discover -s benchmark -t . -p 'test_*.py' -v
-
-# Local pre-push verification (never runs git push):
-# host checks only, no clean-tree requirement, isolated build/pre-push/ outputs
-bash benchmark/pre_push.sh
-# full clean-tree host + Docker Linux + extended five-way byte-identity gate
-bash benchmark/pre_push.sh --full
-
-# Docker image build + smoke provenance (no host package install)
-bash benchmark/prepare_tools.sh
-# original and extended benchmark datasets/references (kept out of Git)
-python3 benchmark/benchmark.py prepare
-python3 benchmark/prepare_extended.py
-# native Linux build, locked tests, C++ simple_test, and toy Rust checks
-python3 benchmark/linux_check.py --platform linux/arm64
-# full extended C++/Linux-Rust/macOS-Rust byte-identity acceptance
-python3 benchmark/linux_benchmark.py --run-set NAME
 ```
 
-`linux_check.py --datasets` only prepares/validates extended inputs; the extended
-acceptance itself is run by `benchmark/linux_benchmark.py`. Benchmark datasets,
-results, and third-party benchmarking tools are prepared locally, are ignored by
-Git, and are never committed.
+Prepare the public benchmark inputs and native Rust benchmark:
 
-`benchmark/pre_push.sh` is the repository-wide local pre-push entry point:
-- Default runs whitespace checks (`git diff --check` for working and staged
-  trees), staged artifact-policy checks, `cargo fmt --check`, locked Cargo tests,
-  all Python tests via discovery, unchanged C++ `simple_test` (k=255 and bundled
-  gzip/bzip2 inputs) in an isolated native optimized CMake build, native optimized
-  Rust `--release --locked` builds, and `file`/`otool`/`ldd`/`dumpversion` binary
-  and linkage checks. It does not run the Cargo-ignored performance speed-gate
-  test and does not overwrite `release/` or historical `benchmark/results/` run sets.
-- `--full` additionally requires a clean tracked/staged tree and no untracked
-  source/build inputs before acceptance, prepares/validates original and extended
-  datasets, runs `benchmark/prepare_tools.sh`, `benchmark/linux_check.py`, and a
-  fresh unique `benchmark/linux_benchmark.py --run-set ...` covering both extended
-  datasets with the documented five-way FASTA/QUAST byte identity.
-
-All logs, per-step provenance, and `summary.json` are preserved in the Git-ignored
-`build/pre-push/<timestamp-pid>/` directory, including on failure. See
-the [benchmark guide](benchmark/README.md) for pinned dataset sources, checksums,
-artifact policy, clean-tree rules, log locations, and comparison policy.
-
-Usage
------
-
-### Basic usage
 ```sh
-megahit -1 pe_1.fq -2 pe_2.fq -o out  # 1 paired-end library
-megahit --12 interleaved.fq -o out # one paired & interleaved paired-end library
-megahit -1 a1.fq,b1.fq,c1.fq -2 a2.fq,b2.fq,c2.fq -r se1.fq,se2.fq -o out # 3 paired-end libraries + 2 SE libraries
-megahit_core contig2fastg 119 out/intermediate_contigs/k119.contig.fa > k119.fastg # get FASTG from the intermediate contigs of k=119
+python3 benchmark/benchmark.py prepare
+python3 benchmark/rust_benchmark.py build
+python3 benchmark/rust_benchmark.py execute --run-set NAME
+python3 benchmark/rust_benchmark.py verify --run-set NAME
 ```
-The contigs can be found `final.contigs.fa` in the output directory.
 
-### Advanced usage
-- `--kmin-1pass`: if sequencing depth is low and too much memory used when build the graph of k_min
-- `--presets meta-large`: if the metagenome is complex (i.e., bio-diversity is high, for example soil metagenomes)
-- `--cleaning-rounds 1 --disconnect-ratio 0`: get less pruned assembly (usually shorter contigs)
-- `--continue -o out`: resume an interrupted job from `out`
+The native comparison also requires the C++ development oracle and accepted
+baseline described in [benchmark/README.md](benchmark/README.md); neither is
+needed for a normal Rust assembly.
 
-To see the full manual, run `megahit` without parameters or with `-h`.
+Prepare Linux tools and the additional datasets:
 
-Also, our [wiki](https://github.com/voutcn/megahit/wiki) may be helpful.
+```sh
+bash benchmark/prepare_tools.sh
+python3 benchmark/prepare_extended.py
+python3 benchmark/linux_check.py --platform linux/arm64
+python3 benchmark/linux_benchmark.py --run-set NAME --platform linux/arm64
+```
 
-### Temporary directory for compressed inputs
+Use the repository-wide gate before pushing changes:
 
-MEGAHIT uses named pipes (FIFOs) to read gzip and bzip2 input. By default,
-these pipes are created under the output directory's `tmp` subdirectory.
-If `os.mkfifo` fails, for example with `OSError: [Errno 22] Invalid argument`,
-check whether that filesystem supports named pipes. Use
-`--tmp-dir /path/to/writable/local-scratch` with an existing directory on
-a filesystem that supports FIFOs. The output directory can stay where it is.
+```sh
+# Host checks with isolated build artifacts
+bash benchmark/pre_push.sh
 
-### Examples
+# Also validate datasets, Docker Linux, and extended five-way byte identity
+bash benchmark/pre_push.sh --full
+```
 
-There is an example of a real assembly on this [wiki page](https://github.com/voutcn/megahit/wiki/An-example-of-real-assembly) 
-and its corresponding [interactive Jupyter notebook](https://biotutorials.org/megahit). Contributed by Noah Lebovic (@lebovic).
+The full gate requires a clean committed tree. Datasets, scratch directories,
+results, and third-party benchmarking source stay out of Git. Commands, logs,
+hashes, source provenance, and timing records remain in ignored
+`build/pre-push/<timestamp-pid>/` and `benchmark/results/NAME/` directories.
 
-Publications
-------------
+## Algorithm references
 
--   Li, D., Liu, C-M., Luo, R., Sadakane, K., and Lam, T-W., (2015) MEGAHIT: An ultra-fast single-node solution for large and complex metagenomics assembly via succinct de Bruijn graph. *Bioinformatics*, doi: 10.1093/bioinformatics/btv033 \[PMID: [25609793](http://www.ncbi.nlm.nih.gov/pubmed/25609793)\].
--   Li, D., Luo, R., Liu, C.M., Leung, C.M., Ting, H.F., Sadakane, K., Yamashita, H. and Lam, T.W., 2016. MEGAHIT v1.0: A Fast and Scalable Metagenome Assembler driven by Advanced Methodologies and Community Practices. Methods.
+- Li, D., Liu, C-M., Luo, R., Sadakane, K., and Lam, T-W. (2015).
+  *MEGAHIT: An ultra-fast single-node solution for large and complex
+  metagenomics assembly via succinct de Bruijn graph*. Bioinformatics.
+  DOI: 10.1093/bioinformatics/btv033.
+- Li, D., Luo, R., Liu, C.M., Leung, C.M., Ting, H.F., Sadakane, K., and Lam,
+  T.W. (2016). *MEGAHIT v1.0: A Fast and Scalable Metagenome Assembler driven by
+  Advanced Methodologies and Community Practices*. Methods.
 
-License
--------
+## License
 
-This project is licensed under the GPLv3 License - see the [LICENSE](LICENSE) file for details
+GPLv3 or later; see [LICENSE](LICENSE).

@@ -511,8 +511,7 @@ class LinuxBenchmarkTests(unittest.TestCase):
 
     def test_readme_continue_fallback_matches_driver_behavior(self):
         text = (lc.ROOT / "README.md").read_text()
-        section = text.split("Native Rust implementation", 1)[1].split("\nUsage\n-----", 1)[0]
-        normalized = " ".join(section.split()).lower()
+        normalized = " ".join(text.split()).lower()
         self.assertIn("only when `out/options.json` is missing", normalized)
         self.assertIn("`out/options.json` exists", normalized)
         self.assertIn("`out/checkpoints.txt` does not", normalized)
@@ -521,20 +520,20 @@ class LinuxBenchmarkTests(unittest.TestCase):
 
 
 class ExtendedDocumentationTests(unittest.TestCase):
-    def test_root_readme_documents_native_rust_and_preserves_cpp(self):
+    def test_root_readme_is_rust_focused_with_correctness_and_performance_evidence(self):
         text = (lc.ROOT / "README.md").read_text()
-        for original in (
+        for legacy in (
             "conda install -c bioconda megahit",
             "guix install megahit",
             "vout/megahit",
             "git submodule update --init",
             "make simple_test",
             "os.mkfifo",
+            "MEGAHIT-1.2.9",
         ):
-            self.assertIn(original, text)
-        self.assertIn("Native Rust implementation", text)
-        section = text.split("Native Rust implementation", 1)[1].split("\nUsage\n-----", 1)[0]
+            self.assertNotIn(legacy, text)
         for required in (
+            "[RUST.md](RUST.md)",
             "cargo install --path rust --locked",
             "megahit_core",
             "target-cpu=native",
@@ -557,14 +556,66 @@ class ExtendedDocumentationTests(unittest.TestCase):
             "benchmark/linux_benchmark.py",
             "gzip",
             "bzip2",
-            "named pipe",
+            "Byte-identical",
+            "Performance",
+            "fea4a3f21020be5834b1f1e3b600827e346fa1b4",
+            "docs-native-fea4a3f",
+            "pre-push-fea4a3f21020-1798609023220053000",
+            "3b06868cc3a91e17eeb1007fccef1e3604b3b75fd2db56f8428fe9e422567d74",
+            "126e354bac2920c3747d89d1fb1c685099204bff0b3a249dc95d8038b664e28b",
+            "c01989b8431daba80ce92e17b3f27032c7079039bfa2fa6fbbcdcc9fdd2f1a33",
+            "3a5845c318bfc1be2afd35bd4b731406a3b03676eb9a74f715b982052a7b2848",
+            "8dbfc39533d96aaf2eef0dbd84338ff6e2971beb8acb0719a3c38619ec7f944b",
+            "6f518c9911a63b018ad378410f57af27133435d54a7cae14fc48e9b32d086291",
+            "f501aebf07842567723672980684914871f5267cbd9fa03b240156b41cd08826",
+            "a2a76cb7ac77798454abf71727c6c561a1562ca5b23117ce4fead4cd473ae361",
+            "Rust/C++",
+            "Peak RSS",
+            "15–255",
+            "at most 28",
         ):
-            self.assertIn(required, section, required)
-        self.assertTrue("stream" in section.lower())
-        self.assertTrue("together" in section.lower() or "sibling" in section.lower())
-        self.assertNotIn("2×", section)
-        self.assertNotIn("2x", section.lower())
-        self.assertNotIn("amd64", section.lower())
+            self.assertIn(required, text, required)
+        self.assertIn("stream", text.lower())
+        self.assertIn("sibling", text.lower())
+        self.assertIn("2×", text)
+        self.assertIn("unmet", text.lower())
+        self.assertIn("amd64", text.lower())
+        self.assertNotIn("NATIVE_PERFORMANCE_TABLE", text)
+
+    def test_rust_guide_covers_implementation_and_reproduction(self):
+        text = (lc.ROOT / "RUST.md").read_text()
+        for required in (
+            "megahit_core",
+            "rayon",
+            "serde_json",
+            "buildlib",
+            "read2sdbg",
+            "seq2sdbg",
+            "iterate",
+            "assemble",
+            "local",
+            "Kmer",
+            "SdBG",
+            "ForwardLookup",
+            "options.json",
+            "checkpoints.txt",
+            "final.contigs.fa",
+            "record multisets",
+            "memory",
+            "checkpoint",
+            "Docker",
+            "linux/arm64",
+            "target-cpu=native",
+            "2×",
+            "unmet",
+        ):
+            self.assertIn(required, text, required)
+
+    def test_rust_guide_distinguishes_default_and_one_pass_first_graph(self):
+        text = (lc.ROOT / "RUST.md").read_text()
+        self.assertIn("run count followed by seq2sdbg by default", text)
+        self.assertIn("read2sdbg directly when --kmin-1pass", text)
+        self.assertIn("--min-count 1", text)
 
     def test_benchmark_readme_documents_extended_tools_sources_and_policy(self):
         text = (lc.ROOT / "benchmark/README.md").read_text()
