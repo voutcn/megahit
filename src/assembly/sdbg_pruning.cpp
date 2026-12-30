@@ -80,83 +80,103 @@ int64_t Trim(SDBG &dbg, int len, AtomicBitVector &ignored) {
   int64_t number_tips = 0;
   AtomicBitVector to_remove(dbg.size());
   std::vector<uint64_t> path;
+  // most edges are ignored, skip them word by word
+  const uint64_t kWordSize = AtomicBitVector::kBitsPerWord;
 
 #pragma omp parallel for reduction(+ : number_tips) private(path)
-  for (uint64_t id = 0; id < dbg.size(); ++id) {
-    if (!ignored.at(id) && dbg.EdgeOutdegreeZero(id)) {
-      uint64_t prev = SDBG::kNullID;
-      uint64_t cur = id;
-      bool is_tip = false;
-      path.clear();
-      path.push_back(id);
+  for (uint64_t begin = 0; begin < dbg.size(); begin += kWordSize) {
+    if (ignored.word_at(begin) == ~AtomicBitVector::word_type(0)) {
+      continue;
+    }
+    const uint64_t end = std::min(begin + kWordSize, dbg.size());
+    for (uint64_t id = begin; id < end; ++id) {
+      if (!ignored.at(id) && dbg.EdgeOutdegreeZero(id)) {
+        uint64_t prev = SDBG::kNullID;
+        uint64_t cur = id;
+        bool is_tip = false;
+        path.clear();
+        path.push_back(id);
 
-      for (int i = 1; i < len; ++i) {
-        int status = dbg.UniquePrevEdgeStatus(cur, &prev);
-        if (status != 1) {
-          is_tip = (status == 0);
-          break;
-        } else if (!dbg.IsUniqueValidInNode(cur)) {
-          is_tip = true;
-          break;
-        } else {
-          path.push_back(prev);
-          cur = prev;
+        for (int i = 1; i < len; ++i) {
+          int status = dbg.UniquePrevEdgeStatus(cur, &prev);
+          if (status != 1) {
+            is_tip = (status == 0);
+            break;
+          } else if (!dbg.IsUniqueValidInNode(cur)) {
+            is_tip = true;
+            break;
+          } else {
+            path.push_back(prev);
+            cur = prev;
+          }
         }
-      }
-      if (is_tip) {
-        for (unsigned long i : path) {
-          to_remove.set(i);
-        }
-        ++number_tips;
-        ignored.set(id);
-        ignored.set(path.back());
-        if (prev != SDBG::kNullID) {
-          ignored.unset(prev);
+        if (is_tip) {
+          for (unsigned long i : path) {
+            to_remove.set(i);
+          }
+          ++number_tips;
+          ignored.set(id);
+          ignored.set(path.back());
+          if (prev != SDBG::kNullID) {
+            ignored.unset(prev);
+          }
         }
       }
     }
   }
 
 #pragma omp parallel for reduction(+ : number_tips) private(path)
-  for (uint64_t id = 0; id < dbg.size(); ++id) {
-    if (!ignored.at(id) && dbg.EdgeIndegreeZero(id)) {
-      uint64_t next = SDBG::kNullID;
-      uint64_t cur = id;
-      bool is_tip = false;
-      path.clear();
-      path.push_back(id);
+  for (uint64_t begin = 0; begin < dbg.size(); begin += kWordSize) {
+    if (ignored.word_at(begin) == ~AtomicBitVector::word_type(0)) {
+      continue;
+    }
+    const uint64_t end = std::min(begin + kWordSize, dbg.size());
+    for (uint64_t id = begin; id < end; ++id) {
+      if (!ignored.at(id) && dbg.EdgeIndegreeZero(id)) {
+        uint64_t next = SDBG::kNullID;
+        uint64_t cur = id;
+        bool is_tip = false;
+        path.clear();
+        path.push_back(id);
 
-      for (int i = 1; i < len; ++i) {
-        int status = dbg.UniqueNextEdgeStatus(cur, &next);
-        if (status != 1) {
-          is_tip = (status == 0);
-          break;
-        } else if (!dbg.HasUniqueIncomingKnown(cur)) {
-          is_tip = true;
-          break;
-        } else {
-          path.push_back(next);
-          cur = next;
+        for (int i = 1; i < len; ++i) {
+          int status = dbg.UniqueNextEdgeStatus(cur, &next);
+          if (status != 1) {
+            is_tip = (status == 0);
+            break;
+          } else if (!dbg.HasUniqueIncomingKnown(cur)) {
+            is_tip = true;
+            break;
+          } else {
+            path.push_back(next);
+            cur = next;
+          }
         }
-      }
-      if (is_tip) {
-        for (unsigned long i : path) {
-          to_remove.set(i);
-        }
-        ++number_tips;
-        ignored.set(id);
-        ignored.set(path.back());
-        if (next != SDBG::kNullID) {
-          ignored.unset(next);
+        if (is_tip) {
+          for (unsigned long i : path) {
+            to_remove.set(i);
+          }
+          ++number_tips;
+          ignored.set(id);
+          ignored.set(path.back());
+          if (next != SDBG::kNullID) {
+            ignored.unset(next);
+          }
         }
       }
     }
   }
 
 #pragma omp parallel for
-  for (uint64_t id = 0; id < dbg.size(); ++id) {
-    if (to_remove.at(id)) {
-      dbg.SetInvalidEdge(id);
+  for (uint64_t begin = 0; begin < dbg.size(); begin += kWordSize) {
+    if (to_remove.word_at(begin) == 0) {
+      continue;
+    }
+    const uint64_t end = std::min(begin + kWordSize, dbg.size());
+    for (uint64_t id = begin; id < end; ++id) {
+      if (to_remove.at(id)) {
+        dbg.SetInvalidEdge(id);
+      }
     }
   }
   return number_tips;
@@ -165,13 +185,29 @@ int64_t Trim(SDBG &dbg, int len, AtomicBitVector &ignored) {
 uint64_t RemoveTips(SDBG &dbg, int max_tip_len) {
   uint64_t number_tips = 0;
   SimpleTimer timer;
-  AtomicBitVector ignored(dbg.size());
+  // ignore all edges but those with zero in-degree or zero out-degree
+  const std::vector<AtomicBitVector::word_type> all_ones(
+      dbg.size() / AtomicBitVector::kBitsPerWord + 1,
+      ~AtomicBitVector::word_type(0));
+  AtomicBitVector ignored(all_ones.begin(), all_ones.end());
 
 #pragma omp parallel for
   for (uint64_t id = 0; id < dbg.size(); ++id) {
-    if (!dbg.IsValidEdge(id) ||
-        (!dbg.EdgeIndegreeZero(id) && !dbg.EdgeOutdegreeZero(id))) {
-      ignored.set(id);
+    if (!dbg.IsLast(id)) {
+      continue;
+    }
+    uint64_t outgoings[4], incomings[4];
+    int out_degree = dbg.OutgoingEdgesOfNode(id, outgoings);
+    int in_degree = dbg.IncomingEdgesOfNode(id, incomings);
+    if (in_degree == 0) {
+      for (int i = 0; i < out_degree; ++i) {
+        ignored.unset(outgoings[i]);
+      }
+    }
+    if (out_degree == 0) {
+      for (int i = 0; i < in_degree; ++i) {
+        ignored.unset(incomings[i]);
+      }
     }
   }
 

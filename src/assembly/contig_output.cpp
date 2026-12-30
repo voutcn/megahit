@@ -68,7 +68,8 @@ void OutputContigs(UnitigGraph &graph, ContigWriter *contig_writer,
                                                              // must not output
                                                              // final contigs
 
-#pragma omp parallel for
+  // the length of unitigs is highly skewed
+#pragma omp parallel for schedule(dynamic, 16)
   for (UnitigGraph::size_type i = 0; i < graph.size(); ++i) {
     auto adapter = graph.MakeVertexAdapter(i);
     if (change_only && !adapter.IsChanged()) {

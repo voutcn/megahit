@@ -23,6 +23,8 @@ class AtomicBitVector {
  public:
   using word_type = WordType;
   using size_type = typename std::vector<word_type>::size_type;
+  static const unsigned kBitsPerByte = 8;
+  static const unsigned kBitsPerWord = sizeof(word_type) * kBitsPerByte;
 
  public:
   /*!
@@ -85,6 +87,14 @@ class AtomicBitVector {
   bool at(size_type i) const {
     return !!(data_array_[i / kBitsPerWord].v.load(std::memory_order_relaxed) &
               (word_type(1) << i % kBitsPerWord));
+  }
+
+  /*!
+   * @param i the index of a bit
+   * @return the word containing the i-th bit
+   */
+  word_type word_at(size_type i) const {
+    return data_array_[i / kBitsPerWord].v.load(std::memory_order_relaxed);
   }
 
   /*!
@@ -169,8 +179,6 @@ class AtomicBitVector {
   };
 
   using array_type = std::vector<AtomicWrapper<word_type>>;
-  static const unsigned kBitsPerByte = 8;
-  static const unsigned kBitsPerWord = sizeof(word_type) * kBitsPerByte;
   size_type size_;
   array_type data_array_;
   static_assert(sizeof(AtomicWrapper<word_type>) == sizeof(word_type), "");
