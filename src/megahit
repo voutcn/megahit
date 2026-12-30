@@ -860,6 +860,7 @@ def iterate(cur_k, step):
                    '-b', contig_prefix(cur_k) + '.bubble_seq.fa',
                    '-t', str(opt.num_cpu_threads),
                    '-k', str(cur_k),
+                   '--k_min', str(opt.k_min),
                    '-s', str(step),
                    '-o', graph_prefix(next_k),
                    '-r', opt.read_lib_path + '.bin']

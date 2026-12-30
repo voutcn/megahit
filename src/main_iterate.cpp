@@ -49,6 +49,7 @@ struct LocalAsmOption {
   string read_file;
   int num_cpu_threads{0};
   int kmer_k{0};
+  int k_min{0};
   int step{0};
   string output_prefix;
 } opt;
@@ -65,6 +66,9 @@ static void ParseIterOptions(int argc, char *argv[]) {
   desc.AddOption("num_cpu_threads", "t", opt.num_cpu_threads,
                  "number of cpu threads, at least 2. 0 for auto detect.");
   desc.AddOption("kmer_k", "k", opt.kmer_k, "(*) current kmer size.");
+  desc.AddOption("k_min", "", opt.k_min,
+                 "kmer size at which multiplicities were counted "
+                 "(default: kmer_k)");
   desc.AddOption("step", "s", opt.step,
                  "(*) step for iteration (<= 28). i.e. this iteration is from "
                  "kmer_k to (kmer_k + step)");
@@ -93,6 +97,9 @@ static void ParseIterOptions(int argc, char *argv[]) {
       throw std::logic_error("Invalid step size!");
     } else if (opt.output_prefix == "") {
       throw std::logic_error("No output prefix!");
+    }
+    if (opt.k_min <= 0 || opt.k_min > opt.kmer_k) {
+      opt.k_min = opt.kmer_k;
     }
     if (opt.num_cpu_threads == 0) {
       opt.num_cpu_threads = omp_get_max_threads();
@@ -127,6 +134,9 @@ static bool ReadReadsAndProcessKernel(const LocalAsmOption &opt,
                                     opt.output_prefix);
   int64_t num_aligned_reads = 0;
   int64_t num_total_reads = 0;
+  // number of (k_min+1)-mers and of new k-mers in all reads
+  int64_t num_min_kmers = 0;
+  int64_t num_new_kmers = 0;
 
   while (true) {
     const auto &read_pkg = reader.Next();
@@ -135,12 +145,19 @@ static bool ReadReadsAndProcessKernel(const LocalAsmOption &opt,
     }
     num_aligned_reads += index.FindNextKmersFromReads(read_pkg, &collector);
     num_total_reads += read_pkg.seq_count();
+    for (size_t i = 0; i < read_pkg.seq_count(); ++i) {
+      const int64_t length = read_pkg.GetSeqView(i).length();
+      num_min_kmers += std::max<int64_t>(0, length - opt.k_min);
+      num_new_kmers += std::max<int64_t>(0, length - opt.kmer_k - opt.step);
+    }
     xinfo("Processed: {}, aligned: {}. Iterative edges: {}\n", num_total_reads,
-          num_aligned_reads, collector.collection().size());
+          num_aligned_reads, collector.size());
   }
-  collector.FlushToFile();
+  const double scale =
+      num_new_kmers > 0 ? static_cast<double>(num_min_kmers) / num_new_kmers : 1;
+  collector.FlushToFile(scale);
   xinfo("Total: {}, aligned: {}. Iterative edges: {}\n", num_total_reads,
-        num_aligned_reads, collector.collection().size());
+        num_aligned_reads, collector.size());
   return true;
 }
 
