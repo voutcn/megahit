@@ -6,7 +6,7 @@ Extend the reviewed native Rust MEGAHIT implementation with reproducible Linux e
 
 ## Selected public datasets
 
-Use the original fragment libraries from GAGE-B, with only the selected `frag_1.fastq.gz` and `frag_2.fastq.gz` members extracted from the checksummed archives:
+Use the original fragment libraries from GAGE-B, with only the selected uncompressed `Data/original/frag_1.fastq` and `Data/original/frag_2.fastq` members extracted from the checksummed archives. The initial preparation attempt guessed `Data.original/frag_1.fastq.gz` and `frag_2.fastq.gz`; that guess was wrong and was corrected after inspecting the actual archive members:
 
 - *Staphylococcus aureus* USA300_TCH1516: `https://gage.cbcb.umd.edu/data/Staphylococcus_aureus/Data.original.tgz`, 283,189,396 bytes, published archive MD5 `4a68891bdb8dbf0fea87aaa5652e415d`. Reference: NCBI `GCF_000017085.1`, assembly `ASM1708v1`, sequence package `https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/017/085/GCF_000017085.1_ASM1708v1/GCF_000017085.1_ASM1708v1_genomic.fna.gz`, 844,083 bytes.
 - *Rhodobacter sphaeroides* 2.4.1 (currently named *Cereibacter sphaeroides* by NCBI): `https://gage.cbcb.umd.edu/data/Rhodobacter_sphaeroides/Data.original.tgz`, 313,590,315 bytes, published archive MD5 `aef767e45a43ea2375af84b9b0a2382d`. Reference: NCBI `GCF_000012905.2`, assembly `ASM1290v2`, sequence package `https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/012/905/GCF_000012905.2_ASM1290v2/GCF_000012905.2_ASM1290v2_genomic.fna.gz`, 1,303,714 bytes.

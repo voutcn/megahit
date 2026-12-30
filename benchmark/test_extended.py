@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from benchmark import benchmark as bh
 from benchmark import prepare_extended as pe
@@ -132,7 +133,7 @@ class ArchiveSelectionTests(unittest.TestCase):
                     ("lane-b/frag_1.fastq.gz", b"also-first"),
                 ],
             )
-            with self.assertRaisesRegex(ValueError, "matching"):
+            with self.assertRaisesRegex(ValueError, "same parent directory"):
                 bh.extract_fastq_pair(
                     wrong_mates,
                     root / "out-mates",
@@ -140,6 +141,47 @@ class ArchiveSelectionTests(unittest.TestCase):
                     member_names=(
                         "lane-a/frag_1.fastq.gz",
                         "lane-b/frag_1.fastq.gz",
+                    ),
+                )
+
+    def test_nonfastq_selected_member_returns_clear_value_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "not-fastq.tgz"
+            write_archive(
+                archive,
+                [
+                    ("lane/notes.txt", b"not FASTQ"),
+                    ("lane/frag_2.fastq.gz", b"second"),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "not FASTQ"):
+                bh.extract_fastq_pair(
+                    archive,
+                    root / "out",
+                    "sample",
+                    member_names=("lane/notes.txt", "lane/frag_2.fastq.gz"),
+                )
+
+    def test_explicit_pair_rejects_different_parent_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "cross-directory.tgz"
+            write_archive(
+                archive,
+                [
+                    ("lane-a/frag_1.fastq.gz", b"first"),
+                    ("lane-b/frag_2.fastq.gz", b"second"),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "same parent directory"):
+                bh.extract_fastq_pair(
+                    archive,
+                    root / "out",
+                    "sample",
+                    member_names=(
+                        "lane-a/frag_1.fastq.gz",
+                        "lane-b/frag_2.fastq.gz",
                     ),
                 )
 
@@ -258,6 +300,49 @@ class PreparationTests(unittest.TestCase):
             pe.prepare_extended(manifest, data_dir)
             self.assertEqual(target.read_bytes(), b">ref\nACGTACGT\n")
 
+    def test_negative_checksum_hash_and_expected_count_cases(self):
+        cases = [
+            ("expected", "pairs", 3, ValueError, "expected 3 pairs, found 2"),
+            ("expected", "bases", 12, ValueError, "expected 12 bases, found 11"),
+            (
+                "expected",
+                "forward_sha256",
+                "0" * 64,
+                ValueError,
+                "selected-read SHA256 mismatch",
+            ),
+            (
+                "reference",
+                "md5",
+                "0" * 32,
+                RuntimeError,
+                "MD5 mismatch",
+            ),
+            ("reference", "bytes", 1, RuntimeError, "download exceeds expected size"),
+        ]
+        for section, key, value, exception, pattern in cases:
+            with self.subTest(section=section, key=key), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest_path = self._fixture(root)
+                document = json.loads(manifest_path.read_text())
+                document["sample"][section][key] = value
+                manifest_path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
+                real_download = pe.download_file
+
+                def download_once(url, path, expected):
+                    return real_download(url, path, expected, attempts=1)
+
+                with mock.patch.object(pe, "download_file", side_effect=download_once):
+                    with self.assertRaises(exception) as raised:
+                        pe.prepare_extended(manifest_path, root / "data")
+                self.assertRegex(str(raised.exception), pattern)
+
+    def test_default_provenance_path_preserves_existing_location(self):
+        self.assertEqual(
+            pe.EXTENDED_PROVENANCE_PATH,
+            bh.DATA_DIR / "extended_provenance.json",
+        )
+
     def test_extended_manifest_pins_measured_counts_and_official_checksums(self):
         manifest = json.loads(pe.EXTENDED_MANIFEST_PATH.read_text())
         self.assertEqual(
@@ -293,13 +378,24 @@ class PreparationTests(unittest.TestCase):
     def test_original_manifest_unchanged_and_generated_data_ignored(self):
         root = Path(__file__).resolve().parent.parent
         original = subprocess.check_output(
-            ["git", "show", "HEAD:benchmark/datasets.json"], cwd=root
+            [
+                "git",
+                "show",
+                "2b385832d2bcb13d949adfa186e592eaec4b47e8:benchmark/datasets.json",
+            ],
+            cwd=root,
         )
         self.assertEqual(original, (root / "benchmark/datasets.json").read_bytes())
         for path in (
             "benchmark/data/extended_provenance.json",
             "benchmark/data/staph_aureus/reads.fastq.gz",
             "benchmark/data/references/reference.fna",
+            "benchmark/results/pre-linux-candidate.patch",
+            "benchmark/results/task/result.fastq",
+            "benchmark/scratch/run/input.fastq",
+            ".DS_Store",
+            "benchmark/.DS_Store",
+            "rust/.DS_Store",
         ):
             subprocess.run(["git", "check-ignore", "-q", path], cwd=root, check=True)
 

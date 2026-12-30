@@ -40,12 +40,16 @@ def prepare_extended(
     manifest_path=EXTENDED_MANIFEST_PATH, data_dir=None, provenance_path=None
 ):
     manifest_path = Path(manifest_path)
+    use_default_data_dir = data_dir is None
     data_dir = Path(data_dir) if data_dir is not None else DATA_DIR
-    provenance_path = (
-        Path(provenance_path)
-        if provenance_path is not None
-        else data_dir / "extended_provenance.json"
-    )
+    if provenance_path is None:
+        provenance_path = (
+            EXTENDED_PROVENANCE_PATH
+            if use_default_data_dir
+            else data_dir / "extended_provenance.json"
+        )
+    else:
+        provenance_path = Path(provenance_path)
     manifest = json.loads(manifest_path.read_text())
     provenance = {
         "manifest_sha256": sha256_file(manifest_path),

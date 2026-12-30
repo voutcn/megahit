@@ -48,7 +48,7 @@
 
 - [ ] **Step 3: Run `python3 -m unittest benchmark.test_extended -v`.** Expected: failure because the extended preparation API/script is absent.
 
-- [ ] **Step 4: Implement selection and preparation.** Preserve `_safe_member` and regular-file checks; select exactly the requested `frag_1.fastq.gz` and `frag_2.fastq.gz` by archive member path. Download/check archives, validate complete FASTQ pairs, verify references, and atomically decompress them. Write manifest SHA256, selected-read SHA256, reference SHA256/MD5, pair/base counts, and length distributions to extended provenance. Use the verified archive values below; obtain reference MD5 values from NCBI `md5checksums.txt` and commit only those metadata values.
+- [ ] **Step 4: Implement selection and preparation.** Preserve `_safe_member` and regular-file checks; select exactly the actual uncompressed `Data/original/frag_1.fastq` and `Data/original/frag_2.fastq` archive member paths. The initial `Data.original/*.fastq.gz` guess was wrong and was rejected before correction. Download/check archives, validate complete FASTQ pairs, verify references, and atomically decompress them. Write manifest SHA256, selected-read SHA256, reference SHA256/MD5, pair/base counts, and length distributions to extended provenance. Use the verified archive values below; obtain reference MD5 values from NCBI `md5checksums.txt` and commit only those metadata values.
 
   - Staphylococcus archive: 283,189,396 bytes; MD5 `4a68891bdb8dbf0fea87aaa5652e415d`.
   - Rhodobacter archive: 313,590,315 bytes; MD5 `aef767e45a43ea2375af84b9b0a2382d`.

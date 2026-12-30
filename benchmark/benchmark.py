@@ -341,6 +341,12 @@ def extract_fastq_pair(archive, destination, output_stem, member_names=None):
                     raise ValueError(f"selected member is not a regular file: {name}")
                 fastq_members.append(selected[0])
         infos = [_mate_info(member.name) for member in fastq_members]
+        if member_names is not None:
+            if any(info is None for info in infos):
+                raise ValueError("selected archive member is not FASTQ")
+            parents = {PurePosixPath(member.name).parent for member in fastq_members}
+            if len(parents) != 1:
+                raise ValueError("selected FASTQ pair must be in the same parent directory")
         if (
             {info[1] for info in infos} != {1, 2}
             or infos[0][0] != infos[1][0]

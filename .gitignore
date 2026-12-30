@@ -39,6 +39,8 @@ sanitizer
 cov
 tsan
 benchmark/data/
+benchmark/results/
 benchmark/scratch/
 *.part
+.DS_Store
 .superpowers/
