@@ -110,6 +110,32 @@ class SequencePackage {
 
   SeqView GetSeqView(size_t seq_id) const { return SeqView(this, seq_id); }
 
+  /**
+   * Prefetch the bases at `offset` and the lookup entry to find its sequence
+   */
+  void PrefetchBases(size_t offset) const {
+    __builtin_prefetch(sequences_.data() + offset / kBasesPerWord);
+    size_t fixed_len_end = num_fixed_len_ * fixed_len_;
+    if (offset >= fixed_len_end) {
+      __builtin_prefetch(pos_to_id_.data() +
+                         (offset - fixed_len_end) / kLookupStep);
+    }
+  }
+
+  /**
+   * Prefetch the start position from where `GetSeqViewByOffset(offset)` starts
+   * searching. Better be called a while after `PrefetchBases(offset)`
+   */
+  void PrefetchStartPos(size_t offset) const {
+    size_t fixed_len_end = num_fixed_len_ * fixed_len_;
+    if (offset >= fixed_len_end) {
+      size_t look_up_entry = (offset - fixed_len_end) / kLookupStep;
+      size_t mid =
+          (pos_to_id_[look_up_entry] + pos_to_id_[look_up_entry + 1]) / 2;
+      __builtin_prefetch(start_pos_.data() + (mid - num_fixed_len_));
+    }
+  }
+
   SeqView GetSeqViewByOffset(size_t offset) const {
     return SeqView(this, GetSeqID(offset));
   }

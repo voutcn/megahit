@@ -23,6 +23,7 @@
 
 #include <algorithm>
 
+#include "prefetching_offset_reader.h"
 #include "sequence/copy_substr.h"
 #include "sequence/kmer.h"
 #include "utils/utils.h"
@@ -297,8 +298,10 @@ void Read2SdbgS1::Lv1FillOffsets(OffsetFiller &filler, int64_t seq_from,
 
 void Read2SdbgS1::Lv2ExtractSubString(OffsetFetcher &fetcher,
                                       SubstrPtr substr_ptr) {
-  while (fetcher.HasNext()) {
-    int64_t full_offset = fetcher.Next();
+  PrefetchingOffsetReader<OffsetFetcher, SeqPackage, 1> offset_reader(
+      fetcher, seq_pkg_->package);
+  while (offset_reader.HasNext()) {
+    int64_t full_offset = offset_reader.Next();
     auto seq_view = seq_pkg_->package.GetSeqViewByOffset(full_offset >> 1);
     unsigned strand = full_offset & 1;
     unsigned offset = (full_offset >> 1) - seq_view.full_offset_in_pkg();
