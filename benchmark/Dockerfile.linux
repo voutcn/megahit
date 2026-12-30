@@ -1,0 +1,23 @@
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+
+ENV LC_ALL=C \
+    TZ=UTC \
+    PYTHONHASHSEED=0 \
+    MEGAHIT_NUM_MERCY_FACTOR=1.0 \
+    OMP_DYNAMIC=FALSE \
+    RUSTFLAGS="-C target-cpu=native" \
+    CARGO_PROFILE_RELEASE_LTO=thin \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake g++ make python3 zlib1g-dev libbz2-dev gzip bzip2 file \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY rust/ /opt/megahit/rust/
+COPY test_data/ /opt/megahit/share/megahit/test_data/
+
+RUN CARGO_TARGET_DIR=/opt/megahit/target \
+    cargo install --path /opt/megahit/rust --root /opt/megahit --locked \
+    && /opt/megahit/bin/megahit_core dumpversion >/dev/null
+
+ENV PATH="/opt/megahit/bin:${PATH}"
