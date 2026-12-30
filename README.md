@@ -8,6 +8,14 @@ MEGAHIT
 
 MEGAHIT is an ultra-fast and memory-efficient NGS assembler. It is optimized for metagenomes, but also works well on generic single genome assembly (small or mammalian size) and single-cell assembly.
 
+## MegaHIT-Rust
+
+A Rust port of MegaHIT that generates byte-identical results and is a bit faster is available at <https://github.com/aquaskyline/megahit-rust>. Byte-identical evidence using the GAGE testing dataset and performance comparison are given in the new repo. If you are using MegaHIT in your pipeline, there is no need to switch to the Rust implementation. But for teaching and learning purposes, or further developments, this Rust implementation serves as a starting point.
+
+## Acceptable PRs
+
+Developed for more than ten years, MegaHIT has been a part of several pipelines, like serving pathogen surveillance. We are expecting only bug fixes and **simple but significant** algorithmic improvements that generate **byte-identical results under all circumstances**. AI-assisted speedup PRs are welcomed from the community, but only those project-tested or time-tested will be merged. Others will remain as PR for reference. We have spent HI (Human Intelligence) efforts into code engineering MegaHIT to make it run darn fast, and we are saving those efforts from being overwritten by AI. MegaHIT could be a piece for post-homo sapiens archaeology purposes. For additional developments to MegaHIT, especially for contributing AI written code, please consider pushing to MegaHIT-Rust.
+
 Installation
 ---------------
 
