@@ -211,7 +211,7 @@ Generated reports and outputs (local, Git-ignored, produced after running the co
 - `benchmark/results/NAME/linux-build-provenance.json` and `macos-rust-build-provenance.json` — build, binary, and image provenance
 - `benchmark/results/NAME/<dataset>/<label>/` — per-run `command.json`, `time.txt`, `driver.log`, `metrics.json`, `final.contigs.fa`, `megahit_out/`, and `quast/report.tsv`
 
-Links to the generated report locations from the recorded verification run:
+Links to the generated report locations from the recorded verification run (run-set `extended-linux-acceptance-2`, produced on clean source commit `f6a6bab24d344cf3a645fbb684a6f599eb822cee`; measured acceptance hashes and provenance are recorded in the Git commit messages and task report):
 
 - [Extended acceptance report](results/extended-linux-acceptance-2/REPORT.md)
 - [Summary JSON](results/extended-linux-acceptance-2/summary.json) and [verification JSON](results/extended-linux-acceptance-2/verification.json)
