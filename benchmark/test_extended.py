@@ -502,5 +502,118 @@ class ProvenanceParameterTests(unittest.TestCase):
                     self.assertIn(str(default_ref.resolve()), " ".join(quast_command))
 
 
+class PrePushArtifactPolicyTests(unittest.TestCase):
+    REAL_SCRIPT = Path(__file__).resolve().with_name("pre_push.sh")
+
+    def _make_repo(self, base):
+        root = Path(base) / "repo"
+        (root / "benchmark").mkdir(parents=True)
+        script = root / "benchmark/pre_push.sh"
+        script.write_bytes(self.REAL_SCRIPT.read_bytes())
+        script.chmod(0o755)
+        (root / "test_data").mkdir()
+        (root / "test_data/r1.il.fa.gz").write_bytes(b"bundled-gz")
+        (root / "test_data/loop.fa").write_text(">loop\nACGT\n")
+        (root / "fixtures").mkdir()
+        (root / "fixtures/existing.fa").write_text(">existing\nACGT\n")
+        (root / "src/parallel_hashmap").mkdir(parents=True)
+        (root / "src/parallel_hashmap/phmap.h").write_text("// header\n")
+        (root / ".gitignore").write_text(
+            "build/\nbenchmark/data/\nbenchmark/results/\nbenchmark/scratch/\n"
+        )
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=root, check=True)
+        return root
+
+    def _check(self, root):
+        return subprocess.run(
+            ["bash", "benchmark/pre_push.sh", "--check-artifact-policy"],
+            cwd=root,
+            text=True,
+            capture_output=True,
+        )
+
+    def test_staged_artifacts_vendor_dirs_and_payloads_are_rejected(self):
+        rejected = [
+            "benchmark/data/reads.fastq",
+            "benchmark/results/run/final.contigs.fa",
+            "benchmark/scratch/tmp/work.bin",
+            "benchmark/vendor/tool/tool.py",
+            "benchmark/external/quast/main.py",
+            "benchmark/third_party/gage/run.sh",
+            "benchmark/third-party/tool/run.py",
+            "vendor/benchmark-tool/setup.py",
+            "external/quast/main.py",
+            "third_party/quast/__init__.py",
+            "benchmark/vendor/src/core.cpp",
+            "downloads/Data.original.tgz",
+            "refs/genome.fna.gz",
+            "refs/genome.fna.bz2",
+            "refs/genome.fa",
+            "reads/lane_1.fastq.gz",
+            "reads/lane_1.fastq.zst",
+            "reads/lane_2.fq.bz2",
+            "archives/library.tar.gz",
+            "benchmark/data/bad\nname.fastq",
+            "benchmark/vendor/ü tool/run.py",
+            "fixtures/new.fa",
+        ]
+        for path in rejected:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                root = self._make_repo(tmp)
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"payload\n")
+                subprocess.run(["git", "add", "-f", "--", path], cwd=root, check=True)
+                completed = self._check(root)
+                self.assertNotEqual(completed.returncode, 0, f"accepted {path!r}: {completed.stdout}")
+                self.assertIn(path, completed.stderr)
+
+    def test_source_manifests_docs_bundled_and_existing_tracked_are_allowed(self):
+        allowed = [
+            "src/assembly/new_unitig.cpp",
+            "rust/src/driver.rs",
+            "rust/Cargo.toml",
+            "rust/Cargo.lock",
+            "benchmark/pre_push.sh",
+            "benchmark/test_pre_push_extra.py",
+            "benchmark/datasets.json",
+            "benchmark/extended_datasets.json",
+            "README.md",
+            "benchmark/README.md",
+            "docs/guide\nnotes.md",
+            "test_data/new_toy.fa",
+            "test_data/new_reads.fastq.gz",
+        ]
+        for path in allowed:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                root = self._make_repo(tmp)
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if path.endswith(".sh"):
+                    target.write_bytes(target.read_bytes() + b"\n# staged edit\n")
+                else:
+                    target.write_bytes(b"source\n")
+                subprocess.run(["git", "add", "-f", "--", path], cwd=root, check=True)
+                completed = self._check(root)
+                self.assertEqual(completed.returncode, 0, f"rejected {path!r}: {completed.stderr}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(tmp)
+            for rel in (
+                "test_data/r1.il.fa.gz",
+                "test_data/loop.fa",
+                "fixtures/existing.fa",
+                "src/parallel_hashmap/phmap.h",
+            ):
+                (root / rel).write_bytes(b"updated bundled or tracked content\n")
+            subprocess.run(["git", "add", "--", "."], cwd=root, check=True)
+            completed = self._check(root)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

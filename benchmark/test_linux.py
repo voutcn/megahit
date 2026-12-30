@@ -1,5 +1,10 @@
 import contextlib
 import io
+import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -596,6 +601,308 @@ class ExtendedDocumentationTests(unittest.TestCase):
         self.assertNotIn("2×", unreleased)
         self.assertNotIn("2x", unreleased.lower())
         self.assertIn("### 1.2.9 / 2019-10-13", text)
+
+
+FAKE_RUNNER_TEMPLATE = r'''#!__PYTHON__
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+log_path = Path(sys.argv[1])
+cmd = sys.argv[2:]
+state_log = os.environ["PRE_PUSH_FAKE_LOG"]
+
+with open(state_log, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(cmd) + "\n")
+
+if cmd and cmd[0] == "git":
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    log_path.write_text(proc.stdout + proc.stderr)
+    sys.exit(proc.returncode)
+
+fail_marker = os.environ.get("PRE_PUSH_FAKE_FAIL", "")
+if fail_marker and fail_marker in " ".join(cmd):
+    log_path.write_text("injected failure for " + fail_marker + "\n")
+    sys.exit(7)
+
+
+def touch_exe(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"fake executable\n")
+    path.chmod(0o755)
+
+
+if cmd and cmd[0] == "cmake":
+    bdir = None
+    if "-B" in cmd:
+        bdir = Path(cmd[cmd.index("-B") + 1])
+    elif "--build" in cmd:
+        bdir = Path(cmd[cmd.index("--build") + 1])
+    if bdir is not None and "--target" not in cmd:
+        for name in ("megahit", "megahit_core", "megahit_core_popcnt", "megahit_core_no_hw_accel"):
+            touch_exe(bdir / name)
+        flags = bdir / "CMakeFiles/megahit_core.dir"
+        flags.mkdir(parents=True, exist_ok=True)
+        (flags / "flags.make").write_text("CXX_FLAGS = -O3 -DNDEBUG -mcpu=native -march=native\n")
+    log_path.write_text("cmake ok: " + " ".join(cmd) + "\n")
+elif cmd and cmd[0] == "cargo" and "build" in cmd:
+    target = Path(cmd[cmd.index("--target-dir") + 1])
+    for name in ("megahit", "megahit_core"):
+        touch_exe(target / "release" / name)
+    log_path.write_text("cargo build ok\n")
+elif cmd and cmd[0] == "file":
+    token = "Mach-O 64-bit executable arm64" if sys.platform == "darwin" else "ELF 64-bit LSB pie executable"
+    log_path.write_text("".join(f"{arg}: {token}\n" for arg in cmd[1:]))
+elif cmd and cmd[0] == "otool":
+    log_path.write_text("\n".join(f"{arg}:\n\t/usr/lib/libSystem.B.dylib" for arg in cmd[1:]) + "\n")
+elif cmd and cmd[0] == "ldd":
+    log_path.write_text("libz.so.1 => /lib/libz.so.1 (0x0000)\n")
+else:
+    log_path.write_text("ok: " + " ".join(cmd) + "\n")
+'''
+
+
+class PrePushOrchestrationTests(unittest.TestCase):
+    REAL_SCRIPT = Path(__file__).resolve().with_name("pre_push.sh")
+
+    def _make_fixture(self, base):
+        outer = Path(base)
+        root = outer / "repo"
+        (root / "benchmark").mkdir(parents=True)
+        (root / "rust/src").mkdir(parents=True)
+        (root / "release").mkdir()
+        (root / "test_data").mkdir()
+        (root / "test_data/r1.il.fa.gz").write_bytes(b"bundled")
+        script = root / "benchmark/pre_push.sh"
+        script.write_bytes(self.REAL_SCRIPT.read_bytes())
+        script.chmod(0o755)
+        (root / "release/megahit").write_bytes(b"HISTORICAL RELEASE BINARY")
+        (root / "rust/src/lib.rs").write_text("pub fn x() {}\n")
+        (root / ".gitignore").write_text(
+            "build/\nrelease/\nbenchmark/data/\nbenchmark/results/\nbenchmark/scratch/\n"
+            "__pycache__/\n*.pyc\n"
+        )
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=root, check=True)
+
+        runner = outer / "fake_runner.py"
+        runner.write_text(FAKE_RUNNER_TEMPLATE.replace("__PYTHON__", sys.executable))
+        runner.chmod(0o755)
+        fake_log = outer / "fake-commands.jsonl"
+        git_log = outer / "git-commands.jsonl"
+
+        git_bin_dir = outer / "bin"
+        git_bin_dir.mkdir()
+        real_git = shutil.which("git")
+        git_shim = git_bin_dir / "git"
+        git_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"open({str(git_log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:2] == ['push'] or (sys.argv[1:2] and 'push' in sys.argv[1:]):\n"
+            "    sys.exit(99)\n"
+            f"os.execv({real_git!r}, [{real_git!r}] + sys.argv[1:])\n"
+        )
+        git_shim.chmod(0o755)
+        return root, runner, fake_log, git_log, git_bin_dir
+
+    def _run_pre_push(self, fixture, args, extra_env=None):
+        root, runner, fake_log, git_log, git_bin_dir = fixture
+        env = os.environ.copy()
+        env["PATH"] = str(git_bin_dir) + os.pathsep + env.get("PATH", "")
+        env["MEGAHIT_PRE_PUSH_FAKE_RUNNER"] = str(runner)
+        env["PRE_PUSH_FAKE_LOG"] = str(fake_log)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", "benchmark/pre_push.sh", *args],
+            cwd=root,
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+
+    @staticmethod
+    def _logged_commands(fake_log):
+        if not fake_log.exists():
+            return []
+        return [json.loads(line) for line in fake_log.read_text().splitlines() if line]
+
+    def _assert_no_push_or_speed_test(self, commands, git_log):
+        for cmd in commands:
+            joined = " ".join(cmd)
+            self.assertNotIn("--ignored", cmd)
+            self.assertNotIn("--include-ignored", cmd)
+            self.assertNotIn("real_datasets_match_accepted_cpp_baseline_and_speed_gate", joined)
+        git_cmds = [json.loads(line) for line in git_log.read_text().splitlines()] if git_log.exists() else []
+        for cmd in git_cmds:
+            self.assertNotIn("push", cmd)
+
+    def test_default_includes_complete_host_suites_and_preserves_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._make_fixture(tmp)
+            root = fixture[0]
+            completed = self._run_pre_push(fixture, [])
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            commands = self._logged_commands(fixture[2])
+            self._assert_no_push_or_speed_test(commands, fixture[3])
+
+            git_diffs = [c for c in commands if c[:2] == ["git", "diff"] and "--check" in c]
+            self.assertTrue(any("--cached" in c for c in git_diffs), git_diffs)
+            self.assertTrue(any("--cached" not in c for c in git_diffs), git_diffs)
+            self.assertTrue(any(c[:1] == ["cargo"] and "fmt" in c and "--check" in c for c in commands))
+            self.assertTrue(any(c[:1] == ["cargo"] and "test" in c and "--locked" in c for c in commands))
+            self.assertTrue(
+                any("unittest" in c and "discover" in c and "benchmark" in c for c in commands),
+                f"missing unittest discovery: {commands}",
+            )
+
+            configure = [c for c in commands if c[:1] == ["cmake"] and "-S" in c]
+            self.assertTrue(configure, commands)
+            conf = configure[-1]
+            self.assertIn("-DCMAKE_BUILD_TYPE=Release", conf)
+            self.assertTrue(any("-mcpu=native" in x or "-march=native" in x for x in conf), conf)
+            bdir = Path(conf[conf.index("-B") + 1])
+            self.assertTrue(str(bdir).startswith(str((root / "build/pre-push").resolve())) or str(bdir).startswith(str(root / "build/pre-push")), bdir)
+            self.assertTrue((bdir.parent / "test_data").is_symlink(), "test_data symlink missing")
+
+            simple_tests = [c for c in commands if "simple_test" in c]
+            self.assertTrue(simple_tests, commands)
+            self.assertTrue(any(c[-2:] == ["--parallel", "1"] for c in simple_tests), simple_tests)
+            self.assertTrue(any(c[:2] == ["gzip", "-t"] for c in commands))
+            self.assertTrue(any(c[:2] == ["bzip2", "-t"] for c in commands))
+            self.assertTrue(any(c and c[0] == "file" for c in commands))
+            linkage_tool = "otool" if sys.platform == "darwin" else "ldd"
+            self.assertTrue(any(c and c[0] == linkage_tool for c in commands))
+            for cmd in commands:
+                if cmd and cmd[0] in ("otool", "ldd", "file"):
+                    self.assertFalse(
+                        any(arg.endswith("cpp-release/megahit") for arg in cmd), cmd
+                    )
+            self.assertTrue(any(c[-1:] == ["dumpversion"] for c in commands))
+
+            for cmd in commands:
+                self.assertNotIn("benchmark/prepare_tools.sh", cmd)
+                self.assertFalse(any("linux_check.py" in part for part in cmd))
+                self.assertFalse(any("linux_benchmark.py" in part for part in cmd))
+                self.assertFalse(any("prepare_extended.py" in part for part in cmd))
+                self.assertFalse("prepare" in cmd and "benchmark/benchmark.py" in cmd)
+                for flag in ("-B", "--target-dir"):
+                    if flag in cmd:
+                        target = cmd[cmd.index(flag) + 1]
+                        self.assertNotEqual(Path(target).name, "release", cmd)
+                        self.assertIn("pre-push", target, cmd)
+
+            self.assertEqual((root / "release/megahit").read_bytes(), b"HISTORICAL RELEASE BINARY")
+            summaries = list((root / "build/pre-push").glob("*/summary.json"))
+            self.assertEqual(len(summaries), 1)
+            summary = json.loads(summaries[0].read_text())
+            self.assertEqual(summary["status"], "passed")
+            self.assertEqual(summary["mode"], "default")
+
+    def test_full_reaches_preparation_linux_and_extended_acceptance_uniquely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._make_fixture(tmp)
+            run_sets = []
+            for _ in range(2):
+                fixture[2].write_text("") if fixture[2].exists() else None
+                completed = self._run_pre_push(fixture, ["--full"])
+                self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+                commands = self._logged_commands(fixture[2])
+                self._assert_no_push_or_speed_test(commands, fixture[3])
+                joined = [" ".join(c) for c in commands]
+
+                def index_of(fragment):
+                    matches = [i for i, s in enumerate(joined) if fragment in s]
+                    self.assertTrue(matches, f"missing {fragment}: {joined}")
+                    return matches[0]
+
+                prep_orig = index_of("benchmark/benchmark.py prepare")
+                prep_ext = index_of("benchmark/prepare_extended.py")
+                tools = index_of("benchmark/prepare_tools.sh")
+                linux = index_of("benchmark/linux_check.py")
+                extended_idx = index_of("benchmark/linux_benchmark.py")
+                self.assertLess(max(prep_orig, prep_ext), tools)
+                self.assertLess(tools, linux)
+                self.assertLess(linux, extended_idx)
+                self.assertTrue(any("cargo" in c and "test" in c for c in commands))
+                self.assertTrue(any("simple_test" in c for c in commands))
+
+                ext_cmd = commands[extended_idx]
+                run_set = ext_cmd[ext_cmd.index("--run-set") + 1]
+                self.assertTrue(run_set.startswith("pre-push-"), run_set)
+                run_sets.append(run_set)
+            self.assertEqual(len(set(run_sets)), 2)
+
+    def test_full_rejects_dirty_or_untracked_sources_before_expensive_steps(self):
+        mutations = (
+            ("tracked", "rust/src/lib.rs", False),
+            ("staged", "rust/src/lib.rs", True),
+            ("untracked", "rust/src/untracked_helper.rs", False),
+            ("untracked_py", "benchmark/extra_input.py", False),
+        )
+        for kind, rel, staged in mutations:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                fixture = self._make_fixture(tmp)
+                root = fixture[0]
+                (root / rel).write_text("dirty change\n")
+                if staged:
+                    subprocess.run(["git", "add", rel], cwd=root, check=True)
+                completed = self._run_pre_push(fixture, ["--full"])
+                self.assertNotEqual(completed.returncode, 0)
+                commands = self._logged_commands(fixture[2])
+                joined = " ".join(" ".join(c) for c in commands)
+                self.assertNotIn("linux_benchmark.py", joined)
+                self.assertNotIn("linux_check.py", joined)
+                self.assertNotIn("docker", joined)
+
+    def test_fail_fast_stops_after_failed_step_and_preserves_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._make_fixture(tmp)
+            root = fixture[0]
+            completed = self._run_pre_push(
+                fixture, ["--full"], {"PRE_PUSH_FAKE_FAIL": "linux_check.py"}
+            )
+            self.assertNotEqual(completed.returncode, 0)
+            commands = self._logged_commands(fixture[2])
+            joined = [" ".join(c) for c in commands]
+            self.assertTrue(any("linux_check.py" in s for s in joined), joined)
+            self.assertFalse(any("linux_benchmark.py" in s for s in joined), joined)
+            summaries = list((root / "build/pre-push").glob("*/summary.json"))
+            self.assertEqual(len(summaries), 1)
+            summary = json.loads(summaries[0].read_text())
+            self.assertEqual(summary["status"], "failed")
+            failed = [s for s in summary["steps"] if s["status"] == "failed"]
+            self.assertEqual(len(failed), 1)
+            log_file = Path(failed[0]["log"])
+            self.assertTrue(log_file.is_file())
+            self.assertIn("injected failure", log_file.read_text())
+            self.assertTrue((summaries[0].parent).as_posix().endswith("pre-push/" + summaries[0].parent.name))
+            status_out = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)
+            self.assertEqual(status_out, "", f"tracked/untracked pollution: {status_out}")
+
+
+class PrePushDocumentationTests(unittest.TestCase):
+    def test_pre_push_commands_scope_cleanliness_and_logs_documented(self):
+        root = Path(__file__).resolve().parent.parent
+        readmes = (root / "README.md").read_text(), (root / "benchmark/README.md").read_text()
+        for text in readmes:
+            self.assertIn("bash benchmark/pre_push.sh", text)
+            self.assertIn("--full", text)
+            self.assertIn("build/pre-push/", text)
+        bench = readmes[1]
+        self.assertIn("git diff --check", bench)
+        self.assertIn("untracked", bench)
+        self.assertIn("--check-artifact-policy", bench)
+        self.assertNotIn("Benchmark results remain visible", bench)
+        self.assertIn("ignored by Git", bench)
+        for path in ("build/pre-push/anything/provenance.json", "benchmark/results/run/x"):
+            subprocess.run(["git", "check-ignore", "-q", path], cwd=root, check=True)
 
 
 if __name__ == "__main__":

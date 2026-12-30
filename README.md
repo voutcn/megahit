@@ -197,8 +197,13 @@ Run from the repository root:
 
 ```sh
 cargo test --manifest-path rust/Cargo.toml --locked
-python3 -m unittest benchmark.test_benchmark benchmark.test_determinism \
-  benchmark.test_build benchmark.test_linux benchmark.test_extended -v
+python3 -m unittest discover -s benchmark -t . -p 'test_*.py' -v
+
+# Local pre-push verification (never runs git push):
+# host checks only, no clean-tree requirement, isolated build/pre-push/ outputs
+bash benchmark/pre_push.sh
+# full clean-tree host + Docker Linux + extended five-way byte-identity gate
+bash benchmark/pre_push.sh --full
 
 # Docker image build + smoke provenance (no host package install)
 bash benchmark/prepare_tools.sh
@@ -213,9 +218,27 @@ python3 benchmark/linux_benchmark.py --run-set NAME
 
 `linux_check.py --datasets` only prepares/validates extended inputs; the extended
 acceptance itself is run by `benchmark/linux_benchmark.py`. Benchmark datasets,
-results, and third-party benchmarking tools are prepared locally and never
-committed. See the [benchmark guide](benchmark/README.md) for pinned dataset
-sources, checksums, comparison policy, and generated report locations.
+results, and third-party benchmarking tools are prepared locally, are ignored by
+Git, and are never committed.
+
+`benchmark/pre_push.sh` is the repository-wide local pre-push entry point:
+- Default runs whitespace checks (`git diff --check` for working and staged
+  trees), staged artifact-policy checks, `cargo fmt --check`, locked Cargo tests,
+  all Python tests via discovery, unchanged C++ `simple_test` (k=255 and bundled
+  gzip/bzip2 inputs) in an isolated native optimized CMake build, native optimized
+  Rust `--release --locked` builds, and `file`/`otool`/`ldd`/`dumpversion` binary
+  and linkage checks. It does not run the Cargo-ignored performance speed-gate
+  test and does not overwrite `release/` or historical `benchmark/results/` run sets.
+- `--full` additionally requires a clean tracked/staged tree and no untracked
+  source/build inputs before acceptance, prepares/validates original and extended
+  datasets, runs `benchmark/prepare_tools.sh`, `benchmark/linux_check.py`, and a
+  fresh unique `benchmark/linux_benchmark.py --run-set ...` covering both extended
+  datasets with the documented five-way FASTA/QUAST byte identity.
+
+All logs, per-step provenance, and `summary.json` are preserved in the Git-ignored
+`build/pre-push/<timestamp-pid>/` directory, including on failure. See
+the [benchmark guide](benchmark/README.md) for pinned dataset sources, checksums,
+artifact policy, clean-tree rules, log locations, and comparison policy.
 
 Usage
 -----

@@ -73,7 +73,7 @@ Run directories must be fresh. Assemblies run sequentially with 64 GiB as the Sd
 - `benchmark/results/NAME/verification.json`: exact-repeatability evidence, raw final-FASTA statistics, and diagnostic intermediate-FASTA hashes. QUAST's main report rows retain its default contig filtering.
 - `benchmark/results/NAME/REPORT.md`: accepted human-readable baseline.
 
-Raw datasets and scratch files are ignored by Git. Benchmark results remain visible for future development comparisons.
+Raw datasets, scratch files, and benchmark results are local and ignored by Git (`benchmark/data/`, `benchmark/results/`, `benchmark/scratch/`). Results remain on local disk for future development comparisons, but they are not tracked or committed.
 
 ## Accepted baseline: `m3-native-e234225`
 
@@ -163,6 +163,45 @@ Pinned selected-read SHA256 values:
 - `rhodo_sphaeroides` (`2.4.1_1.fastq` / `2.4.1_2.fastq`): forward `105fcbd8af0365e7b29ce5dbcfcae93ac850b55875fc864c9dcc5af565a2d6a0`, reverse `6973fa1e2604a673b8b32e569e6a9f00c5c79b8f5d7f775a4af4ef0c6445a22d`.
 
 Both extended datasets use manifest k-list `21,29,39,59,79,99,119`.
+
+## Pre-push verification gate
+
+Run from the repository root; neither mode ever runs `git push`:
+
+```bash
+# Host-only verification (working tree may have changes; staged artifacts are rejected)
+bash benchmark/pre_push.sh
+
+# Clean-tree host + Docker Linux + extended five-way byte-identity acceptance
+bash benchmark/pre_push.sh --full
+
+# Standalone staged-artifact policy check
+bash benchmark/pre_push.sh --check-artifact-policy
+```
+
+### Default scope (`bash benchmark/pre_push.sh`)
+
+- Runs `git diff --check` on both the working tree and staged changes (`git diff --cached --check`), and checks staged paths with a null-safe artifact policy. It rejects staged `benchmark/data/`, `benchmark/results/`, and `benchmark/scratch/` files (even with `git add -f`), vendor/external/`third_party` directories, and newly staged sequence/reference payloads or archives (`.fastq`, `.fq`, `.fa`, `.fasta`, `.fna` and their compressed forms, `.tgz`/`.tar*`/`.zip`, etc.). Source, tests, manifests, docs, bundled `test_data/` toy inputs, and modifications to existing tracked files outside those payload directories are allowed.
+- Runs `cargo fmt --manifest-path rust/Cargo.toml -- --check` and locked Rust tests (`cargo test --locked`) into an isolated Cargo target directory. The Cargo suite exercises its non-ignored end-to-end tests and never passes `--ignored` or `--include-ignored`: the ignored separate 2× speed test (`real_datasets_match_accepted_cpp_baseline_and_speed_gate`) is not run and is not claimed to pass.
+- Runs all Python tests via discovery: `python3 -m unittest discover -s benchmark -t . -p 'test_*.py' -v` (`benchmark/__init__.py` makes the directory discoverable as a package).
+- Configures and builds an unchanged C++ `Release` build (`-O3 -DNDEBUG`) in a fresh directory with host-native CPU flags (`-mcpu=native` on Apple Silicon with Homebrew LLVM/libomp, otherwise `-march=native` on Linux or non-Homebrew hosts) and verifies the native flag in generated target flags. It runs the unchanged C++ `simple_test` target (`--parallel 1`, covering `--test`, k=255, and the bundled inputs), plus explicit `gzip -t` and `bzip2 -t` checks of `test_data/r1.il.fa.gz` and `test_data/r2.il.fa.bz2`.
+- Builds fresh native optimized Rust release binaries (`RUSTFLAGS="-C target-cpu=native"`, thin LTO, one code-generation unit, `--locked --bins`). It checks binary existence/non-emptiness, verifies `file` architecture/format output (`Mach-O` on macOS, `ELF` on Linux) per native binary (Rust `megahit`/`megahit_core` and the three C++ `megahit_core*` executables), checks their real dynamic linkage (`otool -L` on macOS, `ldd` on Linux, rejecting `not found` or non-object outputs), and executes `megahit_core dumpversion` for both C++ and Rust. The C++ `megahit` entry point is the Python driver script and is checked separately for non-empty existence.
+
+Every host build, Cargo target, and test log lives in a fresh, Git-ignored per-run directory under `build/pre-push/<timestamp-pid>/`. A `test_data` symlink next to `cpp-release` makes the bundled C++ test inputs visible without touching the repository root. The historical `release/` build and accepted run directories in `benchmark/results/` are never configured into or overwritten. Default mode does not require a clean tree.
+
+### Full scope (`bash benchmark/pre_push.sh --full`)
+
+Before expensive work, `--full` requires clean tracked and staged state relative to `HEAD` (`git diff --quiet HEAD --`) and no untracked source/build inputs (using the same exclusions as `linux_check.source_provenance`: ignored data/results/scratch, `build/`, `release/`, Cargo targets, and Python caches). It fails fast if the tree is dirty or has untracked sources. Otherwise it additionally runs:
+
+1. Original dataset preparation/validation (`python3 benchmark/benchmark.py prepare`) and extended GAGE-B preparation/validation (`python3 benchmark/prepare_extended.py`).
+2. `bash benchmark/prepare_tools.sh` (pinned Linux image build and smoke run).
+3. All default host checks above.
+4. `python3 benchmark/linux_check.py --platform linux/arm64` (clean tracked/untracked state re-verified).
+5. Clean tracked/staged/untracked-source state re-verified immediately before a fresh unique acceptance run-set: `python3 benchmark/linux_benchmark.py --run-set pre-push-<commit>-<nanoseconds> --platform linux/arm64`. This runs both extended datasets (`staph_aureus` and `rhodo_sphaeroides`) at the documented settings (24 threads, 64 GiB cap, `--mem-flag 2`, `--min-count 2`, `--min-contig-len 200`, manifest k-list) and enforces five-way byte identity of `final.contigs.fa` and `quast/report.tsv` across Linux C++ and the two fresh Linux and two fresh macOS Rust runs, plus the intermediate comparison policy. No speed gate is applied and no 2× goal is claimed.
+
+### Logs and provenance
+
+Each invocation writes all command logs and a machine-readable `summary.json` (commit, mode, step commands/return codes/status, log paths, run-set name, and final `passed`/`failed` status) under `build/pre-push/<timestamp-pid>/`. `build/` is ignored by Git, and nothing is deleted on failure: the gate stops at the first failing step and prints the failing log path. Extended acceptance outputs and reports additionally remain in their own fresh ignored `benchmark/results/<run-set>/` directory, and `linux_check.py` / `prepare_tools.sh` provenance remains under ignored `build/linux/`.
 
 ## Linux checks and extended C++/Rust acceptance
 
