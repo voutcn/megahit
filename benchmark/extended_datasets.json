@@ -1,0 +1,64 @@
+{
+  "staph_aureus": {
+    "accession": "USA300_TCH1516",
+    "organism": "Staphylococcus aureus USA300_TCH1516",
+    "source": "https://gage.cbcb.umd.edu/data/Staphylococcus_aureus/Data.original.tgz",
+    "k_list": "21,29,39,59,79,99,119",
+    "archive": {
+      "url": "https://gage.cbcb.umd.edu/data/Staphylococcus_aureus/Data.original.tgz",
+      "filename": "Staphylococcus_aureus-Data.original.tgz",
+      "members": [
+        "Data/original/frag_1.fastq",
+        "Data/original/frag_2.fastq"
+      ],
+      "bytes": 283189396,
+      "md5": "4a68891bdb8dbf0fea87aaa5652e415d"
+    },
+    "expected": {
+      "pairs": 647052,
+      "bases": 130704504,
+      "forward_sha256": "5b051e9eb8ee0fbdb5ce267341e4b303518a243d13cc790ac21f01033c3336da",
+      "reverse_sha256": "bdcfd1ba7b6c44ef766060f78fd4a20fb1d8038e62b2958e39799e3747c028a4"
+    },
+    "reference": {
+      "accession": "GCF_000017085.1",
+      "assembly": "ASM1708v1",
+      "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/017/085/GCF_000017085.1_ASM1708v1/GCF_000017085.1_ASM1708v1_genomic.fna.gz",
+      "filename": "GCF_000017085.1_ASM1708v1_genomic.fna.gz",
+      "md5_source": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/017/085/GCF_000017085.1_ASM1708v1/md5checksums.txt",
+      "bytes": 844083,
+      "md5": "991e077585099f2f357e6256f242f085"
+    }
+  },
+  "rhodo_sphaeroides": {
+    "accession": "2.4.1",
+    "organism": "Rhodobacter sphaeroides 2.4.1 (Cereibacter sphaeroides)",
+    "source": "https://gage.cbcb.umd.edu/data/Rhodobacter_sphaeroides/Data.original.tgz",
+    "k_list": "21,29,39,59,79,99,119",
+    "archive": {
+      "url": "https://gage.cbcb.umd.edu/data/Rhodobacter_sphaeroides/Data.original.tgz",
+      "filename": "Rhodobacter_sphaeroides-Data.original.tgz",
+      "members": [
+        "Data/original/frag_1.fastq",
+        "Data/original/frag_2.fastq"
+      ],
+      "bytes": 313590315,
+      "md5": "aef767e45a43ea2375af84b9b0a2382d"
+    },
+    "expected": {
+      "pairs": 1025434,
+      "bases": 207137668,
+      "forward_sha256": "105fcbd8af0365e7b29ce5dbcfcae93ac850b55875fc864c9dcc5af565a2d6a0",
+      "reverse_sha256": "6973fa1e2604a673b8b32e569e6a9f00c5c79b8f5d7f775a4af4ef0c6445a22d"
+    },
+    "reference": {
+      "accession": "GCF_000012905.2",
+      "assembly": "ASM1290v2",
+      "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/012/905/GCF_000012905.2_ASM1290v2/GCF_000012905.2_ASM1290v2_genomic.fna.gz",
+      "filename": "GCF_000012905.2_ASM1290v2_genomic.fna.gz",
+      "md5_source": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/012/905/GCF_000012905.2_ASM1290v2/md5checksums.txt",
+      "bytes": 1303714,
+      "md5": "56c224ca6c1d094444ef5582233523bc"
+    }
+  }
+}

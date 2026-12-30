@@ -312,22 +312,34 @@ def _mate_info(name):
     return match.group("stem"), int(match.group("mate")), match.group("ext")
 
 
-def extract_fastq_pair(archive, destination, output_stem):
+def extract_fastq_pair(archive, destination, output_stem, member_names=None):
     destination = Path(destination)
     with tarfile.open(archive, "r:*") as package:
         members = package.getmembers()
         for member in members:
             if not _safe_member(member):
                 raise ValueError(f"unsafe archive member: {member.name}")
-        fastq_members = [
-            member
-            for member in members
-            if member.isfile() and _mate_info(member.name) is not None
-        ]
-        if len(fastq_members) != 2:
-            raise ValueError(
-                f"expected exactly two FASTQ files with matching mate names, found {len(fastq_members)}"
-            )
+        if member_names is None:
+            fastq_members = [
+                member
+                for member in members
+                if member.isfile() and _mate_info(member.name) is not None
+            ]
+            if len(fastq_members) != 2:
+                raise ValueError(
+                    f"expected exactly two FASTQ files with matching mate names, found {len(fastq_members)}"
+                )
+        else:
+            if len(member_names) != 2:
+                raise ValueError("expected exactly two selected archive members")
+            fastq_members = []
+            for name in member_names:
+                selected = [member for member in members if member.name == name]
+                if len(selected) != 1:
+                    raise ValueError(f"expected exactly one archive member: {name}")
+                if not selected[0].isfile():
+                    raise ValueError(f"selected member is not a regular file: {name}")
+                fastq_members.append(selected[0])
         infos = [_mate_info(member.name) for member in fastq_members]
         if (
             {info[1] for info in infos} != {1, 2}
