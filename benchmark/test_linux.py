@@ -477,7 +477,7 @@ class ExtendedDocumentationTests(unittest.TestCase):
             "56c224ca6c1d094444ef5582233523bc",
             "linux/arm64",
             "linux_benchmark.py --run-set NAME",
-            "results/extended-linux-acceptance-1/REPORT.md",
+            "results/extended-linux-acceptance-2/REPORT.md",
             "byte-for-byte",
             "multisets",
             "third-party",

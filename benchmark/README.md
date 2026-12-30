@@ -213,6 +213,6 @@ Generated reports and outputs (local, Git-ignored, produced after running the co
 
 Links to the generated report locations from the recorded verification run:
 
-- [Extended acceptance report](results/extended-linux-acceptance-1/REPORT.md)
-- [Summary JSON](results/extended-linux-acceptance-1/summary.json) and [verification JSON](results/extended-linux-acceptance-1/verification.json)
-- [Linux build provenance](results/extended-linux-acceptance-1/linux-build-provenance.json) and [macOS Rust build provenance](results/extended-linux-acceptance-1/macos-rust-build-provenance.json)
+- [Extended acceptance report](results/extended-linux-acceptance-2/REPORT.md)
+- [Summary JSON](results/extended-linux-acceptance-2/summary.json) and [verification JSON](results/extended-linux-acceptance-2/verification.json)
+- [Linux build provenance](results/extended-linux-acceptance-2/linux-build-provenance.json) and [macOS Rust build provenance](results/extended-linux-acceptance-2/macos-rust-build-provenance.json)

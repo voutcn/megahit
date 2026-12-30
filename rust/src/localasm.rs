@@ -818,10 +818,15 @@ fn histogram_stats(histogram: &BTreeMap<i32, usize>) -> InsertSize {
         .iter()
         .map(|(value, count)| f64::from(*value) * f64::from(*value) * *count as f64)
         .sum::<f64>();
-    let mean = sum / size as f64;
+    let true_mean = sum / size as f64;
+    let integer_sum: u64 = histogram
+        .iter()
+        .map(|(value, count)| (*value as u64) * (*count as u64))
+        .sum();
+    let mean = (integer_sum / size as u64) as f64;
     InsertSize {
         mean,
-        sd: (square_sum / size as f64 - mean * mean).sqrt(),
+        sd: (square_sum / size as f64 - true_mean * true_mean).sqrt(),
     }
 }
 
@@ -1263,6 +1268,29 @@ mod tests {
                 .count() as i32;
             assert_eq!(packed_mismatch(left, right), expected);
         }
+    }
+
+    #[test]
+    fn histogram_stats_uses_cpp_integer_mean_and_floating_sd() {
+        let mut histogram = BTreeMap::new();
+        histogram.insert(100_i32, 1_usize);
+        histogram.insert(200_i32, 2_usize);
+        let stats = histogram_stats(&histogram);
+        assert_eq!(stats.mean, 166.0);
+        let true_mean: f64 = 500.0 / 3.0;
+        let expected_sd: f64 = ((10_000.0 + 2.0 * 40_000.0) / 3.0 - true_mean * true_mean).sqrt();
+        assert!((stats.sd - expected_sd).abs() < 1e-12, "{stats:?}");
+
+        let mut insert_like = BTreeMap::new();
+        insert_like.insert(173_i32, 2_usize);
+        insert_like.insert(174_i32, 1_usize);
+        let insert_stats = histogram_stats(&insert_like);
+        assert_eq!(insert_stats.mean, 173.0);
+        assert_eq!(
+            insert_stats.sd,
+            ((2.0 * 173.0_f64.powi(2) + 174.0_f64.powi(2)) / 3.0 - (520.0_f64 / 3.0).powi(2))
+                .sqrt()
+        );
     }
 
     #[test]
