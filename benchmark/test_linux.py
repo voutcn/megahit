@@ -283,6 +283,15 @@ class LinuxBenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lb.parse_linux_time(LINUX_TIME_SAMPLE.replace("Elapsed (wall clock) time (h:mm:ss or m:ss): 1:05.25", ""))
 
+    def test_parse_linux_time_requires_exit_status(self):
+        without_status = LINUX_TIME_SAMPLE.replace("\tExit status: 0\n", "")
+        self.assertNotIn("Exit status", without_status)
+        with self.assertRaises(ValueError) as raised:
+            lb.parse_linux_time(without_status)
+        self.assertEqual(str(raised.exception), "missing Linux exit status")
+        nonzero = LINUX_TIME_SAMPLE.replace("Exit status: 0", "Exit status: 2")
+        self.assertEqual(lb.parse_linux_time(nonzero)["exit_status"], 2)
+
     def test_host_container_path_mapping_precedence_and_roundtrip(self):
         run_root = (lc.ROOT / "benchmark/results/linux-map-probe").resolve()
         inside_run = run_root / "staph_aureus/linux-rust-1/megahit_out"
@@ -413,6 +422,96 @@ class LinuxBenchmarkTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 with contextlib.redirect_stderr(io.StringIO()):
                     lb.parse_args([])
+
+    def _clean_source_prov(self):
+        return {
+            "git_commit": "a" * 40,
+            "source_diff_sha256": "b" * 64,
+            "tracked_tree_clean": True,
+            "untracked_sources": [],
+            "untracked_source_records": {},
+        }
+
+    def test_source_provenance_rejects_untracked_sources_initially(self):
+        clean = self._clean_source_prov()
+        lb.verify_initial_source_provenance(clean)
+        with_untracked = {
+            **clean,
+            "untracked_sources": ["rust/src/untracked_helper.rs"],
+            "untracked_source_records": {
+                "rust/src/untracked_helper.rs": {
+                    "path": "rust/src/untracked_helper.rs",
+                    "bytes": 10,
+                    "sha256": "c" * 64,
+                }
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "untracked"):
+            lb.verify_initial_source_provenance(with_untracked)
+        with self.assertRaises(ValueError):
+            lb.verify_initial_source_provenance(
+                {**clean, "tracked_tree_clean": False}
+            )
+
+    def test_after_linux_provenance_requires_unchanged_commit_diff_and_untracked(self):
+        before = self._clean_source_prov()
+        lb.verify_unchanged_source_provenance(before, dict(before))
+        mutations = [
+            {**before, "tracked_tree_clean": False},
+            {**before, "source_diff_sha256": "d" * 64},
+            {**before, "git_commit": "e" * 40},
+            {
+                **before,
+                "untracked_sources": ["benchmark/untracked_gen.py"],
+                "untracked_source_records": {
+                    "benchmark/untracked_gen.py": {
+                        "path": "benchmark/untracked_gen.py",
+                        "bytes": 5,
+                        "sha256": "f" * 64,
+                    }
+                },
+            },
+            {
+                **before,
+                "untracked_source_records": {
+                    "stray.py": {"path": "stray.py", "bytes": 1, "sha256": "0" * 64}
+                },
+            },
+        ]
+        for index, after in enumerate(mutations):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                lb.verify_unchanged_source_provenance(before, after)
+
+    def test_execute_rejects_untracked_sources_before_preparation(self):
+        from unittest import mock
+
+        dirty_untracked = {
+            **self._clean_source_prov(),
+            "untracked_sources": ["benchmark/extra_input.py"],
+            "untracked_source_records": {},
+        }
+        def forbid_call(*args, **kwargs):
+            raise AssertionError("execute progressed past untracked-source guard")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(lb, "RESULTS_DIR", Path(tmp)), \
+                mock.patch.object(lb.lc, "source_provenance", return_value=dirty_untracked), \
+                mock.patch.object(lb, "prepare_extended", side_effect=forbid_call) as prepare_mock, \
+                mock.patch.object(lb, "ensure_quast", side_effect=forbid_call), \
+                mock.patch.object(lb, "build_linux_binaries", side_effect=forbid_call):
+                with self.assertRaisesRegex(ValueError, "untracked"):
+                    lb.execute("untracked-rejection-probe", "linux/arm64")
+                prepare_mock.assert_not_called()
+
+    def test_readme_continue_fallback_matches_driver_behavior(self):
+        text = (lc.ROOT / "README.md").read_text()
+        section = text.split("Native Rust implementation", 1)[1].split("\nUsage\n-----", 1)[0]
+        normalized = " ".join(section.split()).lower()
+        self.assertIn("only when `out/options.json` is missing", normalized)
+        self.assertIn("`out/options.json` exists", normalized)
+        self.assertIn("`out/checkpoints.txt` does not", normalized)
+        self.assertIn("saved options are loaded", normalized)
+        self.assertIn("checkpoint log starts empty", normalized)
 
 
 class ExtendedDocumentationTests(unittest.TestCase):

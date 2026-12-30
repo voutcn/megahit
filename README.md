@@ -152,9 +152,11 @@ Options relevant to native Rust:
 -   `--min-count` (minimum k-mer multiplicity filter, default 2) and
     `--min-contig-len` (minimum output contig length, default 200).
 -   `--presets meta-large` or `--presets meta-sensitive` for complex metagenomes.
--   `--continue -o out`: resumes from `out/checkpoints.txt` and the saved
-    `out/options.json`. When no checkpoint/options file exists, it switches back
-    to a normal run; use a fresh `-o` for a clean re-run.
+-   `--continue -o out`: resumes from `out` using saved `out/options.json` and
+    checkpoint log `out/checkpoints.txt`. It falls back to a normal run only
+    when `out/options.json` is missing. If `out/options.json` exists but
+    `out/checkpoints.txt` does not, the saved options are loaded and the
+    checkpoint log starts empty; use a fresh `-o` for a clean re-run.
 -   `--test`: assembles the bundled toy dataset; `--tmp-dir DIR` sets a scratch
     directory; `-f` allows an existing output directory.
 

@@ -107,12 +107,14 @@ def parse_linux_time(text):
         raise ValueError("missing Linux elapsed wall time")
     if not rss:
         raise ValueError("missing Linux maximum resident set size")
+    if not exit_status:
+        raise ValueError("missing Linux exit status")
     return {
         "wall_seconds": _elapsed_seconds(elapsed.group(1)),
         "user_seconds": float(user.group(1)),
         "system_seconds": float(system.group(1)),
         "max_rss_bytes": int(rss.group(1)) * 1024,
-        "exit_status": int(exit_status.group(1)) if exit_status else 0,
+        "exit_status": int(exit_status.group(1)),
     }
 
 
@@ -643,6 +645,26 @@ def write_report(run_root, summary):
     (run_root / "REPORT.md").write_text("\n".join(lines))
 
 
+def verify_initial_source_provenance(source_prov):
+    if not source_prov.get("tracked_tree_clean"):
+        raise ValueError("tracked source tree is not clean; commit source before acceptance")
+    if source_prov.get("untracked_sources"):
+        raise ValueError(
+            "untracked source/build inputs present before acceptance; commit or remove them: "
+            f"{source_prov['untracked_sources']}"
+        )
+
+
+def verify_unchanged_source_provenance(before, after):
+    verify_initial_source_provenance(after)
+    if after.get("git_commit") != before.get("git_commit"):
+        raise ValueError("git HEAD commit changed during Linux build")
+    if after.get("source_diff_sha256") != before.get("source_diff_sha256"):
+        raise ValueError("tracked source changed during Linux build")
+    if after.get("untracked_source_records") != before.get("untracked_source_records"):
+        raise ValueError("untracked source records changed during Linux build")
+
+
 def execute(run_set, platform=lc.DEFAULT_PLATFORM):
     if platform not in lc.PLATFORMS:
         raise ValueError(f"unsupported Linux platform: {platform}")
@@ -650,8 +672,7 @@ def execute(run_set, platform=lc.DEFAULT_PLATFORM):
     ensure_fresh_output_directory(run_root)
 
     source_prov = lc.source_provenance()
-    if not source_prov["tracked_tree_clean"]:
-        raise ValueError("tracked source tree is not clean; commit source before acceptance")
+    verify_initial_source_provenance(source_prov)
 
     prepare_extended()
     manifest = json.loads(EXTENDED_MANIFEST_PATH.read_text())
@@ -672,8 +693,7 @@ def execute(run_set, platform=lc.DEFAULT_PLATFORM):
     linux_build = build_linux_binaries(run_root, platform)
     write_json(run_root / "linux-build-provenance.json", linux_build)
     source_after_linux = lc.source_provenance()
-    if not source_after_linux["tracked_tree_clean"] or source_after_linux["source_diff_sha256"] != source_prov["source_diff_sha256"]:
-        raise ValueError("tracked source changed during Linux build")
+    verify_unchanged_source_provenance(source_prov, source_after_linux)
 
     print(f"[{run_set}] building fresh macOS optimized Rust binaries", flush=True)
     macos_build = build_macos_rust(run_root)
