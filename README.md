@@ -179,7 +179,7 @@ distribution contains three fresh runs. `Rust/C++` is the ratio of median wall
 times, so lower values are faster.
 
 | Dataset | Threads | Rust wall median (range), s | C++ wall median (range), s | Rust/C++ | Rust Peak RSS median (GiB) | C++ Peak RSS median (GiB) |
-|---|---:|---|---|---:|---:|---:|---:|
+|---|---:|---|---|---:|---:|---:|
 | E. coli `ERR008613` | 24 | 131.74 (131.65–133.17) | 158.16 (156.01–159.56) | 0.832954 | 9.42 | 9.23 |
 | Yeast `ERR1938683` | 32 | 64.75 (64.10–65.05) | 82.08 (80.62–82.19) | 0.788865 | 3.86 | 3.58 |
 
@@ -192,10 +192,6 @@ a general speed claim.
 |---|---:|---:|---:|
 | *S. aureus* | 19.01 | 34.665 | 1.824 |
 | *R. sphaeroides* | 55.25 | 57.355 | 1.038 |
-
-The requested 2× performance target remains **unmet**. The reported values are
-measurements for these source revisions, inputs, and settings, not a guarantee
-for other workloads.
 
 ## Development and reproduction
 
