@@ -56,6 +56,165 @@ make simple_test  # will test MEGAHIT with a toy dataset
 # make install if needed
 ```
 
+Native Rust implementation
+--------------------------
+
+This branch also provides a native Rust implementation in `rust/`, consisting of
+two sibling binaries built from one Cargo crate: the `megahit` driver and the
+`megahit_core` core. The original C++ driver and CMake build above are unchanged
+and remain available. The instructions below are specific to native Rust.
+
+### Prerequisites for native Rust
+
+-   Rust toolchain 1.100 or newer (the project and Linux image use Rust/Cargo
+    1.100.1; `rustup toolchain install 1.100.1` installs it with rustup).
+-   A C linker (`cc`, e.g. Xcode Command Line Tools on macOS or `gcc` on Linux).
+-   For compressed input, the `gzip` and `bzip2` command-line programs on `PATH`.
+
+### Locked Cargo installation
+
+Install the locked dependency graph so both binaries are placed together in the
+same `bin` directory:
+
+```sh
+# installs megahit and megahit_core together into ~/.cargo/bin
+cargo install --path rust --locked
+
+# or install into a custom prefix (binaries in PREFIX/bin):
+cargo install --path rust --root /opt/megahit --locked
+```
+
+`--locked` requires Cargo to build with the exact versions in `rust/Cargo.lock`.
+`megahit` locates `megahit_core` next to its own executable, so the two binaries
+must always be deployed together in the same directory; do not copy `megahit`
+alone to another directory. Check an installation with:
+
+```sh
+megahit_core dumpversion
+megahit --test -t 2 -o /tmp/megahit-rust-test
+```
+
+### Building from source: native vs portable
+
+Release settings in `rust/Cargo.toml` already enable `opt-level = 3`, thin LTO,
+and one code-generation unit. `--locked` is used for reproducible builds.
+
+For a **native** build tuned to the build machine's CPU:
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo build \
+  --manifest-path rust/Cargo.toml --release --bins --locked
+# binaries: rust/target/release/megahit and rust/target/release/megahit_core
+```
+
+For a **portable** build without host-specific CPU instruction tuning (suitable
+for copying to other machines with the same OS and CPU architecture), omit
+`-C target-cpu=native`:
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --release --bins --locked
+```
+
+For a native Cargo install add `RUSTFLAGS="-C target-cpu=native"` before
+`cargo install --path rust --locked`; omit it for a portable install. A binary
+built with `-C target-cpu=native` may use instructions not present on older CPUs.
+
+### Basic and advanced usage for native Rust
+
+```sh
+# paired-end library (plain, .gz, and .bz2 inputs supported)
+megahit -1 pe_1.fq.gz -2 pe_2.fq.gz -o out
+
+# interleaved paired-end library
+megahit --12 interleaved.fq.gz -o out
+
+# single-end reads and multiple/mixed libraries
+megahit -r se_1.fq.gz,se_2.fq.bz2 -o out
+megahit -1 a1.fq,b1.fq -2 a2.fq,b2.fq -r se1.fq -o out
+
+# k-list, memory budget, memory mode, and CPU threads
+megahit -1 pe_1.fq.gz -2 pe_2.fq.gz -o out \
+  --k-list 21,29,39,59,79,99,119 \
+  -m 68719476736 --mem-flag 2 --min-count 2 --min-contig-len 200 -t 24
+
+# resume an interrupted run from the last available checkpoint
+megahit --continue -o out
+```
+
+Final contigs are written to `final.contigs.fa` inside the output directory (`-o`).
+Options relevant to native Rust:
+
+-   `--k-list`: comma-separated k-mer sizes (default `21,29,39,59,79,99,119,141`);
+    alternatively `--k-min`, `--k-max`, and `--k-step` can define the iteration.
+-   `-m`/`--memory`: memory budget in bytes, or a fraction below 1 of available
+    memory (default `0.9`). `--mem-flag` selects the SdBG builder memory mode.
+-   `-t`/`--num-cpu-threads`: number of CPU threads (defaults to logical CPUs).
+-   `--min-count` (minimum k-mer multiplicity filter, default 2) and
+    `--min-contig-len` (minimum output contig length, default 200).
+-   `--presets meta-large` or `--presets meta-sensitive` for complex metagenomes.
+-   `--continue -o out`: resumes from `out/checkpoints.txt` and the saved
+    `out/options.json`. When no checkpoint/options file exists, it switches back
+    to a normal run; use a fresh `-o` for a clean re-run.
+-   `--test`: assembles the bundled toy dataset; `--tmp-dir DIR` sets a scratch
+    directory; `-f` allows an existing output directory.
+
+#### Compressed input handling vs the C++ driver
+
+Native Rust streams gzip/bzip2 input directly: it sniffs the leading bytes to
+recognize gzip (`1f 8b`) or bzip2 (`BZh`), runs `gzip -dc` or `bzip2 -dc` as a
+child process, and reads the decompressor's piped stdout without writing named
+pipes or decompressed files to disk. By contrast, the original C++ Python driver
+uses named pipes (FIFOs created with `os.mkfifo`) for compressed inputs under
+`tmp` or `--tmp-dir`, which requires a filesystem supporting FIFOs. Native Rust
+still needs `gzip` and `bzip2` executables installed for compressed input.
+
+### Docker usage with native Rust
+
+`benchmark/Dockerfile.linux` builds a reproducible Linux image from a
+digest-pinned official Rust 1.100.1 image, installing distribution build/runtime
+packages and running `cargo install --locked` so `/opt/megahit/bin` contains both
+`megahit` and `megahit_core`:
+
+```sh
+docker build --platform linux/arm64 -f benchmark/Dockerfile.linux \
+  -t megahit-linux:local .
+# note: pass `megahit ...` as the container command (overrides the default CMD)
+docker run --rm --platform linux/arm64 megahit-linux:local \
+  megahit --test -t 2 -o /tmp/megahit-smoke
+
+# mount reads/workspace and write output into /workspace
+docker run --rm -v "$(pwd):/workspace" -w /workspace megahit-linux:local \
+  megahit -1 MY_PE_READ_1.fq.gz -2 MY_PE_READ_2.fq.gz -o /workspace/out
+```
+
+Only native `linux/arm64` has been verified by this branch's Linux checks.
+
+### Native Rust tests, tools, and dataset preparation
+
+Run from the repository root:
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --locked
+python3 -m unittest benchmark.test_benchmark benchmark.test_determinism \
+  benchmark.test_build benchmark.test_linux benchmark.test_extended -v
+
+# Docker image build + smoke provenance (no host package install)
+bash benchmark/prepare_tools.sh
+# original and extended benchmark datasets/references (kept out of Git)
+python3 benchmark/benchmark.py prepare
+python3 benchmark/prepare_extended.py
+# native Linux build, locked tests, C++ simple_test, and toy Rust checks
+python3 benchmark/linux_check.py --platform linux/arm64
+# full extended C++/Linux-Rust/macOS-Rust byte-identity acceptance
+python3 benchmark/linux_benchmark.py --run-set NAME
+```
+
+`linux_check.py --datasets` only prepares/validates extended inputs; the extended
+acceptance itself is run by `benchmark/linux_benchmark.py`. Benchmark datasets,
+results, and third-party benchmarking tools are prepared locally and never
+committed. See the [benchmark guide](benchmark/README.md) for pinned dataset
+sources, checksums, comparison policy, and generated report locations.
+
 Usage
 -----
 

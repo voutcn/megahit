@@ -1,3 +1,9 @@
+### Unreleased
+-   Add a native Rust MEGAHIT driver and sibling core (`rust/`) with direct streaming of gzip/bzip2 inputs, checkpoint continuation, and locked Cargo installation.
+-   Add native and portable release build workflows, Docker support, and native Rust installation/usage/testing documentation alongside the original C++ instructions.
+-   Add reproducible extended GAGE-B dataset preparation and checksum validation for *Staphylococcus aureus* USA300_TCH1516 and *Rhodobacter sphaeroides* 2.4.1 fragment libraries, committing metadata only.
+-   Add pinned Docker Linux build/test checks and extended Linux/macOS acceptance with byte-identical final FASTA and QUAST TSV gates and the established intermediate multiset policy. This work adds correctness and platform coverage only and does not establish a performance speed target.
+
 ### 1.2.9 / 2019-10-13
 -   Fix segfault triggered by length-zero sequences
 -   Fix memory detection problem for some outdated MacOS versions

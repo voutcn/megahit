@@ -108,8 +108,9 @@ def validate_execution_provenance(run_root, manifest, input_provenance, manifest
             _verify_file_record(record)
 
 
-def prepared_read_paths(dataset_name, accession):
-    provenance = json.loads(PROVENANCE_PATH.read_text())
+def prepared_read_paths(dataset_name, accession, provenance_path=None):
+    path = PROVENANCE_PATH if provenance_path is None else Path(provenance_path)
+    provenance = json.loads(path.read_text())
     reads = provenance["datasets"][dataset_name]["reads"]
     return (
         _record_path(reads["forward"]),
@@ -817,10 +818,11 @@ def ensure_quast(run_root):
         raise RuntimeError(f"QUAST 5.3.0 validation failed: {version_path}")
 
 
-def run_quast(run_root, dataset_name, run_dir):
+def run_quast(run_root, dataset_name, run_dir, provenance_path=None):
     if (run_dir / "quast").exists():
         raise ValueError(f"refusing to overwrite {run_dir / 'quast'}")
-    input_provenance = json.loads(PROVENANCE_PATH.read_text())
+    path = PROVENANCE_PATH if provenance_path is None else Path(provenance_path)
+    input_provenance = json.loads(path.read_text())
     reference = _record_path(
         input_provenance["datasets"][dataset_name]["reference"]["decompressed"]
     )

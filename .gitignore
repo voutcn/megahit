@@ -43,4 +43,7 @@ benchmark/results/
 benchmark/scratch/
 *.part
 .DS_Store
+__pycache__/
+*.pyc
+/rust/target/
 .superpowers/

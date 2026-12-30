@@ -393,11 +393,113 @@ class PreparationTests(unittest.TestCase):
             "benchmark/results/pre-linux-candidate.patch",
             "benchmark/results/task/result.fastq",
             "benchmark/scratch/run/input.fastq",
+            "benchmark/__pycache__/benchmark.cpython-314.pyc",
+            "rust/target/release/megahit",
+            "benchmark/subdir/__pycache__/test_linux.cpython-314.pyc",
             ".DS_Store",
             "benchmark/.DS_Store",
             "rust/.DS_Store",
         ):
             subprocess.run(["git", "check-ignore", "-q", path], cwd=root, check=True)
+
+
+class ProvenanceParameterTests(unittest.TestCase):
+    def test_prepared_read_paths_accepts_extended_provenance_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            forward = root / "f.fastq"
+            reverse = root / "r.fastq"
+            forward.write_bytes(b"f")
+            reverse.write_bytes(b"r")
+            custom = {
+                "datasets": {
+                    "sample": {
+                        "reads": {
+                            "forward": {"path": str(forward)},
+                            "reverse": {"path": str(reverse)},
+                        }
+                    }
+                }
+            }
+            path = root / "extended.json"
+            path.write_text(json.dumps(custom))
+            first, second = bh.prepared_read_paths(
+                "sample", "ignored", provenance_path=path
+            )
+            self.assertEqual(
+                (first.resolve(), second.resolve()),
+                (forward.resolve(), reverse.resolve()),
+            )
+
+    def test_run_quast_uses_supplied_provenance_and_default_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reference = root / "custom_ref.fna"
+            reference.write_text(">ref\nACGT\n")
+            run_dir = root / "runs" / "sample" / "linux-rust-1"
+            run_dir.mkdir(parents=True)
+            (run_dir / "final.contigs.fa").write_text(">c1\nACGT\n")
+            custom_prov = root / "extended_provenance.json"
+            custom_prov.write_text(
+                json.dumps(
+                    {
+                        "datasets": {
+                            "sample": {
+                                "reference": {
+                                    "decompressed": {"path": str(reference)}
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+            original_prov = root / "original_provenance.json"
+            default_ref = root / "default_ref.fna"
+            default_ref.write_text(">ref\nACGT\n")
+            original_prov.write_text(
+                json.dumps(
+                    {
+                        "datasets": {
+                            "sample": {
+                                "reference": {
+                                    "decompressed": {"path": str(default_ref)}
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+
+            def fake_docker(command, **kwargs):
+                report = run_dir / "quast/report.tsv"
+                report.parent.mkdir(exist_ok=True)
+                report.write_text("Assembly\tfinal.contigs.fa\n# contigs\t1\n")
+                return subprocess.CompletedProcess(command, 0)
+
+            with mock.patch.object(bh, "PROVENANCE_PATH", original_prov):
+                with mock.patch.object(bh.subprocess, "run", side_effect=fake_docker):
+                    bh.run_quast(root, "sample", run_dir, provenance_path=custom_prov)
+                    quast_command = json.loads(
+                        (run_dir / "quast-command.json").read_text()
+                    )["command"]
+                    self.assertIn(str(reference.resolve()), " ".join(quast_command))
+
+            run_dir_2 = root / "runs" / "sample" / "default"
+            run_dir_2.mkdir(parents=True)
+            (run_dir_2 / "final.contigs.fa").write_text(">c1\nACGT\n")
+
+            def fake_docker_default(command, **kwargs):
+                (run_dir_2 / "quast").mkdir(exist_ok=True)
+                (run_dir_2 / "quast/report.tsv").write_text("Assembly\tx\n")
+                return subprocess.CompletedProcess(command, 0)
+
+            with mock.patch.object(bh, "PROVENANCE_PATH", original_prov):
+                with mock.patch.object(bh.subprocess, "run", side_effect=fake_docker_default):
+                    bh.run_quast(root, "sample", run_dir_2)
+                    quast_command = json.loads(
+                        (run_dir_2 / "quast-command.json").read_text()
+                    )["command"]
+                    self.assertIn(str(default_ref.resolve()), " ".join(quast_command))
 
 
 if __name__ == "__main__":

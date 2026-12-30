@@ -10,7 +10,7 @@ ENV LC_ALL=C \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    cmake g++ make python3 zlib1g-dev libbz2-dev gzip bzip2 file \
+    cmake g++ make python3 zlib1g-dev libbz2-dev gzip bzip2 file time \
     && rm -rf /var/lib/apt/lists/*
 
 COPY rust/ /opt/megahit/rust/

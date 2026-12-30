@@ -126,3 +126,93 @@ The project's complete `simple_test` target passed on the accepted binary. Three
 - Raw per-run commands, `driver.log`, timing files, assemblies, and QUAST reports under `results/m3-native-e234225/<dataset>/`
 
 To reproduce, run the build and preparation commands above, then use `execute --run-set NAME` with a new run-set name, followed by `verify` and `report` with that name. Existing run directories are deliberately rejected to prevent stale-output reuse.
+
+## Tool and dataset preparation (extended GAGE-B and Linux tools)
+
+Raw datasets, archives, decompressed references, assembly results, scratch directories, and build caches stay out of Git (`benchmark/data/`, `benchmark/results/`, `benchmark/scratch/`, and `build/` are ignored). No third-party benchmarking tool source is ever cloned or vendored into this repository: tools come from distribution packages, the digest-pinned official Rust base image, the existing C++ source oracle in `src/`, and the digest-pinned QUAST 5.3.0 image. Container assembly runs never mount a Docker socket.
+
+Prepare tools and inputs from the repository root:
+
+```bash
+# 1. Build the pinned Linux Docker image and run a smoke test (writes build/linux/*.json)
+bash benchmark/prepare_tools.sh
+
+# 2. Original C++/Rust baseline datasets (unchanged datasets.json and provenance.json)
+python3 benchmark/benchmark.py prepare
+
+# 3. Extended GAGE-B fragment libraries and NCBI references
+python3 benchmark/prepare_extended.py
+```
+
+`benchmark/prepare_tools.sh` builds `megahit-linux:task2-arm64` (for default `PLATFORM=linux/arm64`; override `PLATFORM`/`IMAGE_TAG` for another supported platform) from `benchmark/Dockerfile.linux`. The recipe uses `rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d`, installs only distribution packages (`cmake`, `g++`, `make`, `python3`, `zlib1g-dev`, `libbz2-dev`, `gzip`, `bzip2`, `file`, and `time` for `/usr/bin/time -v`), and installs `megahit` and `megahit_core` together under `/opt/megahit` via `cargo install --locked`. It does not install host packages or push images.
+
+`benchmark/prepare_extended.py` reads `benchmark/extended_datasets.json` and writes `benchmark/data/extended_provenance.json`. For each archive it verifies byte size and published MD5, extracts exactly the selected uncompressed members `Data/original/frag_1.fastq` and `Data/original/frag_2.fastq` (rejecting traversal, duplicates, missing/unrelated members, and mismatched mates), verifies selected-read SHA256 and complete FASTQ pair/base counts, verifies reference size/MD5 from NCBI `md5checksums.txt`, and atomically gunzips the reference. Re-running validates existing files and repairs only derived decompressed references. The original `benchmark/datasets.json` and `benchmark/data/provenance.json` are untouched.
+
+### Extended sources, checksums, and k-list
+
+All metadata above is committed in `benchmark/extended_datasets.json`; sequence payloads are not.
+
+| Dataset | Organism | Archive URL | Archive bytes / MD5 | Pairs / bases | Reference and package URL | Reference MD5 |
+|---|---|---|---|---|---|---|
+| `staph_aureus` | *Staphylococcus aureus* USA300_TCH1516 | `https://gage.cbcb.umd.edu/data/Staphylococcus_aureus/Data.original.tgz` | 283,189,396 / `4a68891bdb8dbf0fea87aaa5652e415d` | 647,052 / 130,704,504 | `GCF_000017085.1` (`ASM1708v1`): `https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/017/085/GCF_000017085.1_ASM1708v1/GCF_000017085.1_ASM1708v1_genomic.fna.gz` (844,083 bytes) | `991e077585099f2f357e6256f242f085` |
+| `rhodo_sphaeroides` | *Rhodobacter sphaeroides* 2.4.1 (*Cereibacter sphaeroides*) | `https://gage.cbcb.umd.edu/data/Rhodobacter_sphaeroides/Data.original.tgz` | 313,590,315 / `aef767e45a43ea2375af84b9b0a2382d` | 1,025,434 / 207,137,668 | `GCF_000012905.2` (`ASM1290v2`): `https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/012/905/GCF_000012905.2_ASM1290v2/GCF_000012905.2_ASM1290v2_genomic.fna.gz` (1,303,714 bytes) | `56c224ca6c1d094444ef5582233523bc` |
+
+Pinned selected-read SHA256 values:
+
+- `staph_aureus` (`USA300_TCH1516_1.fastq` / `USA300_TCH1516_2.fastq`): forward `5b051e9eb8ee0fbdb5ce267341e4b303518a243d13cc790ac21f01033c3336da`, reverse `bdcfd1ba7b6c44ef766060f78fd4a20fb1d8038e62b2958e39799e3747c028a4`.
+- `rhodo_sphaeroides` (`2.4.1_1.fastq` / `2.4.1_2.fastq`): forward `105fcbd8af0365e7b29ce5dbcfcae93ac850b55875fc864c9dcc5af565a2d6a0`, reverse `6973fa1e2604a673b8b32e569e6a9f00c5c79b8f5d7f775a4af4ef0c6445a22d`.
+
+Both extended datasets use manifest k-list `21,29,39,59,79,99,119`.
+
+## Linux checks and extended C++/Rust acceptance
+
+### Native Linux build and test checks (`linux_check.py`)
+
+```bash
+python3 benchmark/linux_check.py --platform linux/arm64
+# optional: also prepare/validate extended inputs before the Linux checks
+python3 benchmark/linux_check.py --platform linux/arm64 --datasets
+```
+
+`benchmark/linux_check.py` builds the platform-specific image tag (`megahit-linux:task2-arm64` for `linux/arm64`, `megahit-linux:task2-amd64` for `linux/amd64`), mounts the checkout read-only at `/src` and a fresh isolated `build/linux/...` directory at `/out`, builds C++ Release and Rust release binaries fresh, runs locked Cargo tests, C++ `simple_test` (including k=255 and bundled gzip/bzip2 test inputs), and two fresh bundled Rust runs. It asserts the resolved image platform, `uname`/package machine, and ELF `file` architecture match the requested platform (no Mach-O reuse), and records source diff/untracked-source SHA256 provenance, binary hashes, image digests, and package versions. Only native `linux/arm64` is verified here; `linux/amd64` emulation is an untested option.
+
+`--datasets` only downloads/validates the extended datasets as preparation for separate extended acceptance; it does not run the extended assemblies. That acceptance is `benchmark/linux_benchmark.py`.
+
+### Extended acceptance (`linux_benchmark.py`)
+
+Commit the source/tests/scripts first so the tracked tree is clean, then run from the repository root:
+
+```bash
+python3 benchmark/linux_benchmark.py --run-set NAME
+# or explicitly:
+python3 benchmark/linux_benchmark.py --run-set NAME --platform linux/arm64
+```
+
+Each run-set name must be new (`benchmark/results/NAME` is created fresh; any existing nonempty run, `megahit_out`, scratch, or `quast` directory is rejected). For each extended dataset the orchestration runs sequentially, with identical settings:
+
+1. One Linux C++ oracle (`/out/linux-build/cpp-release/megahit`, built fresh with GCC `-O3 -DNDEBUG`).
+2. Two fresh Linux native Rust runs (`linux-rust-1`, `linux-rust-2`), built fresh in an isolated Cargo target dir with `--release --bins --locked`, `RUSTFLAGS=-C target-cpu=native`, thin LTO, and one code-generation unit.
+3. Two fresh macOS native Rust runs (`macos-rust-1`, `macos-rust-2`), freshly compiled for the current committed source with the same release profile/flags into an isolated target directory under the run root.
+
+All five runs use 24 threads (`-t 24`), 64 GiB memory cap (`-m 68719476736`), `--mem-flag 2`, `--min-count 2`, `--min-contig-len 200`, and the dataset's manifest k-list, with fixed `LC_ALL=C`, `TZ=UTC`, `PYTHONHASHSEED=0`, `MEGAHIT_NUM_MERCY_FACTOR=1.0`, and `OMP_DYNAMIC=FALSE` (plus `OMP_NUM_THREADS=24`).
+
+QUAST 5.3.0 (`quay.io/biocontainers/quast@sha256:a8d5771c90e4fb6daf32885c56ccece7523344c4e7cd02aa1601a75dff885c22`) runs on the host through the existing `run_quast` helper pointed at `benchmark/data/extended_provenance.json` — no Docker socket is mounted into any Linux container. Blocking gates per dataset:
+
+- `final.contigs.fa` and `quast/report.tsv` exist and are non-empty (final FASTA has contigs) and are byte-for-byte identical across all five runs (Linux C++, both Linux Rust runs, and both macOS Rust runs), not merely sequence-normalized.
+- Intermediates follow the established policy: within Linux (C++ vs Linux Rust 1, C++ vs Linux Rust 2, Linux Rust 1 vs Linux Rust 2) and within macOS (macOS Rust 1 vs macOS Rust 2), stable files match bytewise and `.local.fa` / `.bubble_seq.fa` match as complete decoded record multisets (duplicates preserved). Any mismatch aborts acceptance for investigation at its originating stage; outputs are never normalized or replaced to hide a difference.
+- This is a correctness acceptance gate only: wall time and peak RSS are recorded, but **no speed gate** is applied and it does not establish the separate, still-unmet 2× performance goal.
+
+Timing and provenance recorded in ignored outputs: Linux elapsed/user/system time and peak RSS from `/usr/bin/time -v`, macOS wall/user/sys and peak RSS from `/usr/bin/time -l`, plus monotonic elapsed time, full commands, environment, source commit and clean-tree/diff/untracked-source hashes, image tag/ID/platform/digests and pinned base digest, binary SHA256 and ELF/Mach-O `file` and `ldd` reports, package/tool versions, all final/QUAST SHA256 hashes, raw FASTA statistics, and QUAST quality metrics. Native Rust reads gzip/bzip2 by streaming `gzip -dc`/`bzip2 -dc` pipes, whereas the C++ driver uses named pipes (FIFOs); the prepared extended fragment FASTQs are uncompressed and read directly by both.
+
+Generated reports and outputs (local, Git-ignored, produced after running the command above):
+
+- `benchmark/results/NAME/REPORT.md` — human-readable acceptance report
+- `benchmark/results/NAME/summary.json` and `verification.json` — machine-readable metrics and gates
+- `benchmark/results/NAME/linux-build-provenance.json` and `macos-rust-build-provenance.json` — build, binary, and image provenance
+- `benchmark/results/NAME/<dataset>/<label>/` — per-run `command.json`, `time.txt`, `driver.log`, `metrics.json`, `final.contigs.fa`, `megahit_out/`, and `quast/report.tsv`
+
+Links to the generated report locations from the recorded verification run:
+
+- [Extended acceptance report](results/extended-linux-acceptance-1/REPORT.md)
+- [Summary JSON](results/extended-linux-acceptance-1/summary.json) and [verification JSON](results/extended-linux-acceptance-1/verification.json)
+- [Linux build provenance](results/extended-linux-acceptance-1/linux-build-provenance.json) and [macOS Rust build provenance](results/extended-linux-acceptance-1/macos-rust-build-provenance.json)

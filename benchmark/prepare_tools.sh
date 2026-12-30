@@ -4,7 +4,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 PLATFORM=${PLATFORM:-linux/arm64}
-IMAGE_TAG=${IMAGE_TAG:-megahit-linux:task2}
+IMAGE_TAG=${IMAGE_TAG:-megahit-linux:task2-${PLATFORM#*/}}
 
 command -v docker >/dev/null
 command -v python3 >/dev/null
