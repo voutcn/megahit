@@ -1026,5 +1026,70 @@ class PrePushDocumentationTests(unittest.TestCase):
             subprocess.run(["git", "check-ignore", "-q", path], cwd=root, check=True)
 
 
+class LinuxPerformanceDocumentationTests(unittest.TestCase):
+    def test_root_readme_distinguishes_cpu_targeting_from_linux_scheduling(self):
+        text = (lc.ROOT / "README.md").read_text()
+        section = " ".join(text.split("### Linux performance diagnosis", 1)[1].split())
+        for required in (
+            "target-cpu=native",
+            "generic ARM64",
+            "30.27",
+            "30.05",
+            "53.23",
+            "1.07",
+            "1,134,342",
+            "2,700,247",
+            "results/linux-optimization-review-1/summary.json",
+            "not a stable performance median",
+            "unmet",
+        ):
+            self.assertIn(required, section, required)
+
+    def test_rust_guide_records_linux_profile_and_benchmark_evidence(self):
+        rust = (lc.ROOT / "RUST.md").read_text()
+        section = rust.split("### Linux scheduling and CPU targeting", 1)[1]
+        for required in (
+            "generic ARM64",
+            "53.23",
+            "1.07",
+            "1,134,342",
+            "results/linux-perf-candidate-1/report-flat.txt",
+            "not a stable median",
+            "unmet",
+        ):
+            self.assertIn(required, section, required)
+        benchmark = (lc.ROOT / "benchmark/README.md").read_text()
+        section = " ".join(benchmark.split("## Linux performance investigation", 1)[1].split())
+        for required in (
+            "30.00",
+            "17.89",
+            "1.6769144773616544",
+            "results/linux-optimization-review-1/summary.json",
+            "results/linux-optimization-review-1/source.patch",
+            "full candidate working-tree diff",
+            "not an isolated I/O patch",
+            "No candidate production, test, or benchmark-harness code changes",
+            "68 intermediates",
+            "not a stable median",
+            "unmet",
+        ):
+            self.assertIn(required, section, required)
+        self.assertIn("best 24-thread diagnostic", section)
+        self.assertTrue(benchmark.endswith("\n"))
+
+    def test_documented_native_acceptance_cli_matches_committed_interface(self):
+        text = (lc.ROOT / "benchmark/README.md").read_text()
+        section = text.split("## Native Rust acceptance", 1)[1].split("## Commands", 1)[0]
+        cli = subprocess.check_output(
+            ["git", "show", "HEAD:benchmark/rust_benchmark.py"],
+            cwd=lc.ROOT,
+            text=True,
+        )
+        if "--max-wall-ratio" in cli:
+            self.assertIn("--max-wall-ratio", section)
+        else:
+            self.assertNotIn("--max-wall-ratio", section)
+
+
 if __name__ == "__main__":
     unittest.main()

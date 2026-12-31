@@ -218,6 +218,25 @@ The requested 2× speed target remains **unmet**. Timing distributions and
 explicit median Rust/C++ ratios are reported rather than inferred from selected
 individual runs.
 
+### Linux scheduling and CPU targeting
+
+A generic ARM64 build took 30.05s versus 30.27s for the native
+`target-cpu=native` build on Staphylococcus. The small difference does not
+explain the Linux slowdown. The corresponding C++ run took 17.89s, with 190.42s
+of user CPU time and 1.07s of system CPU time; the native Rust run used 98.38s
+of user CPU time and 53.23s of system CPU time. Profiling recorded 1,134,342
+`sched_yield` calls for Rust versus 47 for C++ and 643,093 versus 65,054 futex
+calls. The principal Linux-specific cost is therefore scheduling and
+synchronization, not Apple instruction selection.
+
+Worker-pool and spinning-output-credit experiments were rejected: they increased
+wall time or CPU consumption without changing the required output semantics.
+Future optimization must reduce this overhead while preserving deterministic
+outputs and bounded memory. The requested 2× target remains **unmet**; these
+are individual measurements, not a stable median. The raw profile is in the Git-ignored
+`benchmark/results/linux-perf-candidate-1/report-flat.txt`, with measurements
+and source provenance in `benchmark/results/linux-optimization-review-1/summary.json`.
+
 Historical design and milestone details are in
 `docs/superpowers/specs/2026-12-27-megahit-rust-design.md` and
 `docs/superpowers/plans/2026-12-27-megahit-rust.md`. Dataset, Linux, and

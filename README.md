@@ -183,6 +183,29 @@ times, so lower values are faster.
 | E. coli `ERR008613` | 24 | 131.74 (131.65–133.17) | 158.16 (156.01–159.56) | 0.832954 | 9.42 | 9.23 |
 | Yeast `ERR1938683` | 32 | 64.75 (64.10–65.05) | 82.08 (80.62–82.19) | 0.788865 | 3.86 | 3.58 |
 
+### Linux performance diagnosis
+
+Apple-specific instruction selection is not the main cause of the observed
+Linux slowdown. A generic ARM64 build took 30.05s versus 30.27s for the native
+`target-cpu=native` build, a difference below 1%. The larger difference was in
+scheduling and synchronization overhead, not CPU feature selection.
+
+| Staphylococcus measurement | Linux C++ | Native Rust | Generic ARM64 Rust |
+|---|---:|---:|---:|
+| Wall time (s) | 17.89 | 30.27 | 30.05 |
+| User CPU time (s) | 190.42 | 98.38 | 97.90 |
+| System CPU time (s) | 1.07 | 53.23 | 52.43 |
+
+Profiling recorded 2,700,247 voluntary context switches for Rust versus 52,542
+for C++, and 1,134,342 `sched_yield` calls versus 47 for C++. Futex calls were
+643,093 versus 65,054. These are individual diagnostic measurements, not a
+stable performance median or evidence of a 2× improvement. The requested 2×
+performance target remains **unmet**.
+
+Local diagnostic commands, rejected experiments, and source provenance are in
+`benchmark/results/linux-optimization-review-1/summary.json` (Git-ignored).
+The reported values describe the measured inputs and settings, not a guarantee
+for other workloads.
 ## Development and reproduction
 
 Run the Rust and Python suites:

@@ -255,3 +255,51 @@ Links to the generated report locations from the recorded verification run (run-
 - [Extended acceptance report](results/extended-linux-acceptance-2/REPORT.md)
 - [Summary JSON](results/extended-linux-acceptance-2/summary.json) and [verification JSON](results/extended-linux-acceptance-2/verification.json)
 - [Linux build provenance](results/extended-linux-acceptance-2/linux-build-provenance.json) and [macOS Rust build provenance](results/extended-linux-acceptance-2/macos-rust-build-provenance.json)
+
+## Linux performance investigation
+
+A subsequent diagnostic run on the local ARM64 Linux environment compared C++
+with native and generic ARM64 Rust builds. The small native-versus-generic
+Rust difference does not support Apple-specific CPU targeting as the primary
+explanation for Linux slowdown.
+
+| Staphylococcus measurement | C++ | Native Rust | Generic ARM64 Rust | Edge-I/O diagnostic variant |
+|---|---:|---:|---:|---:|
+| Wall time (s) | 17.89 | 30.27 | 30.05 | 30.00 |
+| User CPU time (s) | 190.42 | 98.38 | 97.90 | 97.16 |
+| System CPU time (s) | 1.07 | 53.23 | 52.43 | 52.81 |
+
+Profiling recorded 2,700,247 voluntary context switches for Rust versus 52,542
+for C++, 1,134,342 `sched_yield` calls versus 47, and 643,093 futex calls versus
+65,054. The dominant observed Linux cost is scheduling and synchronization.
+The best 24-thread diagnostic Rust/C++ wall ratio is `1.6769144773616544`,
+which does not satisfy the required 0.50 ratio. The 2× goal remains **unmet**.
+
+The scoped worker pool took 59.36s, while Rayon idle spinning took 29.36s at 24
+threads but regressed at lower thread counts. Atomic output credits took 72.55s
+with 1,406.61s of user CPU time. None of these experiments is included in this
+documentation commit.
+
+The edge-I/O variant produced `final.contigs.fa` byte-identical to the C++
+oracle (SHA256 `8dbfc39533d96aaf2eef0dbd84338ff6e2971beb8acb0719a3c38619ec7f944b`).
+The repeat and oracle comparisons each checked 68 intermediates; output identity
+passed under the established stable-byte and decoded-record-multiset policy.
+This small change does not establish the 2× target.
+
+`source.patch` records the full candidate working-tree diff at review time, not
+an isolated I/O patch. Its SHA256 is recorded in `summary.json`; it should not be
+interpreted as the current working-tree diff or as a patch containing only I/O
+changes. No candidate production, test, or benchmark-harness code changes,
+including the edge-I/O change, are included in this documentation commit.
+
+These are single diagnostic measurements, not a stable median. The local,
+Git-ignored evidence files are:
+
+- `benchmark/results/linux-optimization-review-1/summary.json` — measurements,
+  target status, test counts, and source-diff SHA256.
+- `benchmark/results/linux-optimization-review-1/source.patch` — the complete
+  candidate working-tree diff recorded at review time.
+- `benchmark/results/linux-perf-candidate-1/report-flat.txt` — symbol-level CPU
+  profile used to identify scheduler and graph hotspots.
+
+No generated dataset or result payload is included in Git.
