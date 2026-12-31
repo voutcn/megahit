@@ -15,9 +15,14 @@ import time
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(sys.argv[1]).resolve()
+ORACLE_SOURCE_DIR = Path(os.environ.get(
+    "MEGAHIT_ORACLE_SOURCE_DIR", ROOT / "benchmark/tools/megahit-cpp"
+)).expanduser()
+if not ORACLE_SOURCE_DIR.is_absolute():
+    ORACLE_SOURCE_DIR = ROOT / ORACLE_SOURCE_DIR
 CLI_ARGS = sys.argv[2:]
 
-ARTIFACT_DIRS = {"data", "results", "scratch"}
+ARTIFACT_DIRS = {"data", "results", "scratch", "tools"}
 VENDOR_DIRS = {
     "vendor", "vendors", "external", "externals",
     "third_party", "third-party", "thirdparty",
@@ -76,7 +81,7 @@ def artifact_policy_violations(paths, tracked):
         if rel.is_absolute() or ".." in parts or not parts:
             reasons.append("unsafe repository-relative path")
         if len(parts) >= 2 and parts[0] == "benchmark" and parts[1] in ARTIFACT_DIRS:
-            reasons.append("benchmark data/results/scratch directory is ignored and never staged")
+            reasons.append("benchmark data/results/scratch/tools directory is ignored and never staged")
         if any(is_vendor_dir(part) for part in parts[:-1]) or (parts and is_vendor_dir(parts[-1])):
             reasons.append("benchmark vendor/external/third-party source directory is not allowed")
         if is_payload_name(path):
@@ -141,7 +146,7 @@ def parse_args(argv):
 
 def cpp_configure_command(build_dir):
     cmd = [
-        "cmake", "-S", ".", "-B", str(build_dir),
+        "cmake", "-S", str(ORACLE_SOURCE_DIR), "-B", str(build_dir),
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG",
     ]
@@ -297,6 +302,7 @@ def main():
 
         cpp_dir = run_root / "cpp-release"
         cpp_configure = cpp_configure_command(cpp_dir)
+        run_step("prepare-oracle", ["bash", "benchmark/prepare_oracle.sh"])
 
         if args.full:
             clean_acceptance_state()

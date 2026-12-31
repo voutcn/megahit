@@ -14,11 +14,14 @@ if __package__:
         ROOT,
         ensure_fresh_directory,
         file_record,
+        sha256_file,
         write_json,
     )
+    from .oracle import oracle_provenance, oracle_source_dir, prepare_oracle_source
     from .rust_benchmark import compare_intermediates
 else:
-    from benchmark import ROOT, ensure_fresh_directory, file_record, write_json
+    from benchmark import ROOT, ensure_fresh_directory, file_record, sha256_file, write_json
+    from oracle import oracle_provenance, oracle_source_dir, prepare_oracle_source
     from rust_benchmark import compare_intermediates
 
 PINNED_IMAGE = "rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d"
@@ -28,6 +31,10 @@ PLATFORMS = ("linux/arm64", "linux/amd64")
 SOURCE_FILES = (
     ".dockerignore",
     "benchmark/Dockerfile.linux",
+    "benchmark/oracle.patch",
+    "benchmark/oracle.py",
+    "benchmark/prepare_oracle.sh",
+    "benchmark/test_oracle.py",
     "benchmark/prepare_tools.sh",
     "benchmark/linux_check.py",
     "benchmark/linux_benchmark.py",
@@ -119,6 +126,7 @@ def source_provenance():
             for name in SOURCE_FILES
             if (ROOT / name).is_file()
         },
+        "oracle": oracle_provenance(),
     }
 
 
@@ -165,6 +173,8 @@ def docker_run_command(output_dir, platform=DEFAULT_PLATFORM, script="true"):
         "--mount",
         f"type=bind,src={output_dir},dst=/out",
         "--mount",
+        f"type=bind,src={oracle_source_dir()},dst=/oracle,readonly",
+        "--mount",
         f"type=bind,src={output_dir / 'cpp-release'},dst=/src/release,readonly",
     ]
     environment = linux_environment()
@@ -181,7 +191,7 @@ def build_script():
 cargo clean -p megahit --release --manifest-path /src/rust/Cargo.toml --target-dir /out/rust-target
 mkdir -p /out/rust-target /out/cpp-release
 
-cmake -S /src -B /out/cpp-release \
+cmake -S /oracle -B /out/cpp-release \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=gcc \
   -DCMAKE_CXX_COMPILER=g++ \
@@ -250,6 +260,7 @@ def run_checked(command, log_path):
 def run_linux_checks(platform=DEFAULT_PLATFORM, output_dir=None):
     if platform not in PLATFORMS:
         raise ValueError(f"unsupported Linux platform: {platform}")
+    oracle_before = prepare_oracle_source()
     if output_dir is None:
         output_dir = ROOT / "build/linux" / f"{platform.replace('/', '-')}-{time.time_ns()}"
     output_dir = Path(output_dir).resolve()
@@ -259,6 +270,8 @@ def run_linux_checks(platform=DEFAULT_PLATFORM, output_dir=None):
     run_checked(image_build, output_dir / "image-build.log")
     docker_run = docker_run_command(output_dir, platform, build_script())
     run_checked(docker_run, output_dir / "docker-check.log")
+    if oracle_provenance() != oracle_before:
+        raise ValueError("C++ oracle changed during Linux build and checks")
 
     first = output_dir / "rust-test-1"
     second = output_dir / "rust-test-2"

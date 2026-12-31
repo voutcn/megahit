@@ -9,7 +9,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from benchmark import benchmark as bh
 from benchmark import linux_benchmark as lb
 from benchmark import linux_check as lc
 from benchmark.rust_benchmark import compare_intermediates
@@ -140,6 +142,26 @@ class LinuxToolingTests(unittest.TestCase):
         self.assertEqual(len(provenance["git_commit"]), 40)
         self.assertIn("source_diff_sha256", provenance)
         self.assertIn("untracked_sources", provenance)
+
+    def test_linux_checks_prepare_oracle_and_reject_changes_after_build(self):
+        before = {
+            "commit": "e2342251cadbe1f4a20b671a9794a6ec09931e4e",
+            "url": "https://github.com/voutcn/megahit.git",
+            "source_dir": str(lc.ROOT / "benchmark/tools/megahit-cpp"),
+            "patch_sha256": "a" * 64,
+            "effective_diff_sha256": "a" * 64,
+        }
+        changed = {**before, "effective_diff_sha256": "b" * 64}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(lc, "prepare_oracle_source", create=True,
+                                  return_value=before) as prepare_source, \
+                mock.patch.object(lc, "oracle_provenance", create=True,
+                                  return_value=changed), \
+                mock.patch.object(lc, "run_checked") as run_checked:
+            with self.assertRaisesRegex(ValueError, "oracle changed"):
+                lc.run_linux_checks(output_dir=Path(tmp))
+            prepare_source.assert_called_once_with()
+            self.assertEqual(run_checked.call_count, 2)
 
     def test_local_bubble_comparison_preserves_duplicates_and_ignores_order(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -436,11 +458,21 @@ class LinuxBenchmarkTests(unittest.TestCase):
             "tracked_tree_clean": True,
             "untracked_sources": [],
             "untracked_source_records": {},
+            "oracle": {
+                "commit": "e2342251cadbe1f4a20b671a9794a6ec09931e4e",
+                "url": "https://github.com/voutcn/megahit.git",
+                "source_dir": str(lc.ROOT / "benchmark/tools/megahit-cpp"),
+                "patch_sha256": "c" * 64,
+                "effective_diff_sha256": "c" * 64,
+            },
         }
 
     def test_source_provenance_rejects_untracked_sources_initially(self):
         clean = self._clean_source_prov()
         lb.verify_initial_source_provenance(clean)
+        without_oracle = {key: value for key, value in clean.items() if key != "oracle"}
+        with self.assertRaisesRegex(ValueError, "oracle provenance"):
+            lb.verify_initial_source_provenance(without_oracle)
         with_untracked = {
             **clean,
             "untracked_sources": ["rust/src/untracked_helper.rs"],
@@ -466,6 +498,10 @@ class LinuxBenchmarkTests(unittest.TestCase):
             {**before, "tracked_tree_clean": False},
             {**before, "source_diff_sha256": "d" * 64},
             {**before, "git_commit": "e" * 40},
+            {
+                **before,
+                "oracle": {**before["oracle"], "effective_diff_sha256": "f" * 64},
+            },
             {
                 **before,
                 "untracked_sources": ["benchmark/untracked_gen.py"],
@@ -501,6 +537,8 @@ class LinuxBenchmarkTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(lb, "RESULTS_DIR", Path(tmp)), \
+                mock.patch.object(lb.lc, "prepare_oracle_source", create=True,
+                                  return_value=dirty_untracked["oracle"]), \
                 mock.patch.object(lb.lc, "source_provenance", return_value=dirty_untracked), \
                 mock.patch.object(lb, "prepare_extended", side_effect=forbid_call) as prepare_mock, \
                 mock.patch.object(lb, "ensure_quast", side_effect=forbid_call), \
@@ -508,6 +546,65 @@ class LinuxBenchmarkTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "untracked"):
                     lb.execute("untracked-rejection-probe", "linux/arm64")
                 prepare_mock.assert_not_called()
+
+    def test_execute_rejects_oracle_changes_after_linux_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            first = tmp / "first.fastq"
+            second = tmp / "second.fastq"
+            reference_archive = tmp / "reference.fna.gz"
+            reference = tmp / "reference.fna"
+            for path, content in (
+                (first, b"forward\n"),
+                (second, b"reverse\n"),
+                (reference_archive, b"compressed reference\n"),
+                (reference, b">ref\nACGT\n"),
+            ):
+                path.write_bytes(content)
+            manifest = {"staph_aureus": {"accession": "USA300_TCH1516", "k_list": "21"}}
+            manifest_path = tmp / "extended_datasets.json"
+            manifest_path.write_text(json.dumps(manifest))
+            provenance = {
+                "manifest_sha256": bh.sha256_file(manifest_path),
+                "datasets": {
+                    "staph_aureus": {
+                        "reads": {
+                            "forward": bh.file_record(first),
+                            "reverse": bh.file_record(second),
+                        },
+                        "reference": {
+                            **bh.file_record(reference_archive),
+                            "decompressed": bh.file_record(reference),
+                        },
+                    },
+                },
+            }
+            provenance_path = tmp / "extended_provenance.json"
+            provenance_path.write_text(json.dumps(provenance))
+            before = self._clean_source_prov()
+            changed = {
+                **before,
+                "oracle": {**before["oracle"], "effective_diff_sha256": "f" * 64},
+            }
+
+            def unexpected_macos_build(*args):
+                raise AssertionError("oracle mutation was not rejected")
+
+            with mock.patch.object(lb, "RESULTS_DIR", tmp), \
+                    mock.patch.object(lb, "EXTENDED_MANIFEST_PATH", manifest_path), \
+                    mock.patch.object(lb, "EXTENDED_PROVENANCE_PATH", provenance_path), \
+                    mock.patch.object(lb, "prepare_extended"), \
+                    mock.patch.object(lb, "ensure_quast"), \
+                    mock.patch.object(lb, "build_linux_binaries", return_value={}) as build_linux, \
+                    mock.patch.object(lb, "build_macos_rust", side_effect=unexpected_macos_build), \
+                    mock.patch.object(lb.lc, "prepare_oracle_source", create=True,
+                                      return_value=before["oracle"]) as prepare_source, \
+                    mock.patch.object(lb.lc, "source_provenance",
+                                      side_effect=[before, changed]):
+                with self.assertRaisesRegex(ValueError, "oracle changed"):
+                    lb.execute("oracle-mutation-probe", "linux/arm64")
+                prepare_source.assert_called_once_with()
+                build_linux.assert_called_once()
 
     def test_readme_continue_fallback_matches_driver_behavior(self):
         text = (lc.ROOT / "README.md").read_text()
@@ -730,11 +827,10 @@ class PrePushOrchestrationTests(unittest.TestCase):
         script = root / "benchmark/pre_push.sh"
         script.write_bytes(self.REAL_SCRIPT.read_bytes())
         script.chmod(0o755)
-        (root / "release/megahit").write_bytes(b"HISTORICAL RELEASE BINARY")
         (root / "rust/src/lib.rs").write_text("pub fn x() {}\n")
         (root / ".gitignore").write_text(
             "build/\nrelease/\nbenchmark/data/\nbenchmark/results/\nbenchmark/scratch/\n"
-            "__pycache__/\n*.pyc\n"
+            "benchmark/tools/\n__pycache__/\n*.pyc\n"
         )
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
@@ -795,7 +891,7 @@ class PrePushOrchestrationTests(unittest.TestCase):
         for cmd in git_cmds:
             self.assertNotIn("push", cmd)
 
-    def test_default_includes_complete_host_suites_and_preserves_release(self):
+    def test_default_prepares_managed_oracle_and_runs_complete_host_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture = self._make_fixture(tmp)
             root = fixture[0]
@@ -850,12 +946,53 @@ class PrePushOrchestrationTests(unittest.TestCase):
                         self.assertNotEqual(Path(target).name, "release", cmd)
                         self.assertIn("pre-push", target, cmd)
 
-            self.assertEqual((root / "release/megahit").read_bytes(), b"HISTORICAL RELEASE BINARY")
+            oracle_preparation = next(
+                index for index, command in enumerate(commands)
+                if "benchmark/prepare_oracle.sh" in command
+            )
+            cargo_tests = next(
+                index for index, command in enumerate(commands)
+                if command[:2] == ["cargo", "test"]
+            )
+            self.assertLess(oracle_preparation, cargo_tests)
             summaries = list((root / "build/pre-push").glob("*/summary.json"))
             self.assertEqual(len(summaries), 1)
             summary = json.loads(summaries[0].read_text())
             self.assertEqual(summary["status"], "passed")
             self.assertEqual(summary["mode"], "default")
+
+    def test_force_staged_oracle_source_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._make_fixture(tmp)
+            root = fixture[0]
+            source = root / "benchmark/tools/megahit-cpp/src"
+            source.mkdir(parents=True)
+            payload = source / "main.cpp"
+            payload.write_text("int main() { return 0; }\n")
+            subprocess.run(
+                ["git", "add", "-f", "benchmark/tools/megahit-cpp/src/main.cpp"],
+                cwd=root,
+                check=True,
+            )
+            completed = self._run_pre_push(fixture, ["--check-artifact-policy"])
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("benchmark/tools/megahit-cpp/src/main.cpp", completed.stderr)
+            self.assertIn("never staged", completed.stderr)
+
+    def test_cpp_oracle_source_override_is_honored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._make_fixture(tmp)
+            source = Path(tmp) / "custom oracle"
+            completed = self._run_pre_push(
+                fixture, [], {"MEGAHIT_ORACLE_SOURCE_DIR": str(source)}
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            commands = self._logged_commands(fixture[2])
+            configure = next(
+                command for command in commands
+                if command[:1] == ["cmake"] and "-S" in command
+            )
+            self.assertEqual(configure[configure.index("-S") + 1], str(source))
 
     def test_full_reaches_preparation_linux_and_extended_acceptance_uniquely(self):
         with tempfile.TemporaryDirectory() as tmp:

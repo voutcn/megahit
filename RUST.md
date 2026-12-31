@@ -157,9 +157,11 @@ output directory or the explicit force option.
 
 ## Validation and reproducibility
 
-Run the source-level suites with:
+Prepare the downloaded C++ differential-test oracle, then run the source-level
+suites with:
 
 ```sh
+bash benchmark/prepare_oracle.sh
 cargo fmt --manifest-path rust/Cargo.toml -- --check
 cargo test --manifest-path rust/Cargo.toml --locked
 python3 -m unittest discover -s benchmark -t . -p 'test_*.py' -v
@@ -168,7 +170,12 @@ python3 -m unittest discover -s benchmark -t . -p 'test_*.py' -v
 Coverage includes primitive and binary-format fixtures, k=1 through k=255,
 malformed and compressed input, low-memory batches, local assembly,
 deterministic graph/output behavior, and bundled end-to-end assemblies. The C++
-oracle is used for comparison fixtures and benchmarks only.
+oracle is used for comparison fixtures and benchmarks only. It is downloaded
+from the pinned upstream revision `e2342251cadbe1f4a20b671a9794a6ec09931e4e`
+into Git-ignored `benchmark/tools/megahit-cpp`, with `benchmark/oracle.patch`
+applied and verified byte-for-byte. This keeps third-party source out of Git while
+retaining deterministic C++ oracle behavior. `bash benchmark/prepare_oracle.sh`
+builds its binaries into `release/`; normal Rust assemblies do not use them.
 
 The benchmark harness pins dataset URLs, sizes, MD5 values, and selected-read
 SHA256 values. Preparation validates complete FASTQ pairs and reference
@@ -179,6 +186,7 @@ and third-party benchmarking source are excluded from Git.
 For native Rust versus C++ acceptance:
 
 ```sh
+bash benchmark/prepare_oracle.sh
 python3 benchmark/benchmark.py prepare
 python3 benchmark/rust_benchmark.py build
 python3 benchmark/rust_benchmark.py execute --run-set NAME
@@ -197,8 +205,9 @@ python3 benchmark/linux_benchmark.py --run-set NAME --platform linux/arm64
 The Docker build uses
 `rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d`.
 Assembly containers receive a read-only source mount and isolated writable
-output directories. QUAST uses its pinned image on the host; no Docker socket is
-mounted into assembly containers.
+output directories. The downloaded C++ oracle is mounted separately at
+`/oracle`, also read-only. QUAST uses its pinned image on the host; no Docker
+socket is mounted into assembly containers.
 
 `bash benchmark/pre_push.sh` runs the host checks. `--full` additionally
 requires a clean committed tree and runs dataset validation, Docker Linux

@@ -41,6 +41,7 @@ tsan
 benchmark/data/
 benchmark/results/
 benchmark/scratch/
+benchmark/tools/
 *.part
 .DS_Store
 __pycache__/

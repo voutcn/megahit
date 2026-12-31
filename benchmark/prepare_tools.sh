@@ -9,6 +9,7 @@ IMAGE_TAG=${IMAGE_TAG:-megahit-linux:task2-${PLATFORM#*/}}
 command -v docker >/dev/null
 command -v python3 >/dev/null
 docker info >/dev/null
+bash benchmark/prepare_oracle.sh
 
 docker build --platform "$PLATFORM" --tag "$IMAGE_TAG" \
   --file benchmark/Dockerfile.linux .

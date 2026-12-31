@@ -1,0 +1,176 @@
+diff --git a/src/assembly/contig_output.cpp b/src/assembly/contig_output.cpp
+index a6df2da..e6f2b88 100644
+--- a/src/assembly/contig_output.cpp
++++ b/src/assembly/contig_output.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "contig_output.h"
+ #include <cassert>
++#include <vector>
+ #include "definitions.h"
+ #include "unitig_graph.h"
+ 
+@@ -67,54 +68,74 @@ void OutputContigs(UnitigGraph &graph, ContigWriter *contig_writer,
+                                                              // changed contigs,
+                                                              // must not output
+                                                              // final contigs
++  struct Record {
++    std::string sequence;
++    ContigWriter *writer{nullptr};
++    int flag{0};
++    double multi{0.0};
++  };
++  constexpr UnitigGraph::size_type kOutputBlockSize = 1024;
++  for (UnitigGraph::size_type first = 0; first < graph.size();
++       first += kOutputBlockSize) {
++    const auto last = std::min(first + kOutputBlockSize, graph.size());
++    std::vector<Record> records(last - first);
+ 
+ #pragma omp parallel for
+-  for (UnitigGraph::size_type i = 0; i < graph.size(); ++i) {
+-    auto adapter = graph.MakeVertexAdapter(i);
+-    if (change_only && !adapter.IsChanged()) {
+-      continue;
+-    }
+-    double multi = change_only ? 1
+-                               : std::min(static_cast<double>(kMaxMul),
+-                                          adapter.GetAvgDepth());
+-    std::string ascii_contig = graph.VertexToDNAString(adapter);
+-
+-    if (adapter.IsLoop()) {
+-      int flag = contig_flag::kLoop | contig_flag::kStandalone;
+-      auto writer = contig_writer;
+-
+-      if (adapter.IsPalindrome()) {
+-        FoldPalindrome(ascii_contig, graph.k(), adapter.IsLoop());
+-        flag = contig_flag::kStandalone;
++    for (UnitigGraph::size_type i = first; i < last; ++i) {
++      auto adapter = graph.MakeVertexAdapter(i);
++      if (change_only && !adapter.IsChanged()) {
++        continue;
+       }
++      auto &record = records[i - first];
++      record.multi = change_only ? 1
++                                 : std::min(static_cast<double>(kMaxMul),
++                                            adapter.GetAvgDepth());
++      record.sequence = graph.VertexToDNAString(adapter);
+ 
+-      if (final_contig_writer != nullptr) {
+-        if (ascii_contig.length() < min_standalone) {
+-          continue;
+-        } else {
+-          writer = final_contig_writer;
+-        }
+-      }
+-      writer->WriteContig(ascii_contig, graph.k(), i, flag, multi);
+-    } else {
+-      auto out_file = contig_writer;
+-      int flag = 0;
++      if (adapter.IsLoop()) {
++        record.flag = contig_flag::kLoop | contig_flag::kStandalone;
++        record.writer = contig_writer;
+ 
+-      if (adapter.IsStandalone() ||
+-          (graph.InDegree(adapter) == 0 && graph.OutDegree(adapter) == 0)) {
+         if (adapter.IsPalindrome()) {
+-          FoldPalindrome(ascii_contig, graph.k(), adapter.IsLoop());
++          FoldPalindrome(record.sequence, graph.k(), adapter.IsLoop());
++          record.flag = contig_flag::kStandalone;
+         }
+-        flag = contig_flag::kStandalone;
++
+         if (final_contig_writer != nullptr) {
+-          if (ascii_contig.length() < min_standalone) {
++          if (record.sequence.length() < min_standalone) {
++            record.writer = nullptr;
+             continue;
+           } else {
+-            out_file = final_contig_writer;
++            record.writer = final_contig_writer;
++          }
++        }
++      } else {
++        record.writer = contig_writer;
++
++        if (adapter.IsStandalone() ||
++            (graph.InDegree(adapter) == 0 && graph.OutDegree(adapter) == 0)) {
++          if (adapter.IsPalindrome()) {
++            FoldPalindrome(record.sequence, graph.k(), adapter.IsLoop());
++          }
++          record.flag = contig_flag::kStandalone;
++          if (final_contig_writer != nullptr) {
++            if (record.sequence.length() < min_standalone) {
++              record.writer = nullptr;
++              continue;
++            } else {
++              record.writer = final_contig_writer;
++            }
+           }
+         }
+       }
+-      out_file->WriteContig(ascii_contig, graph.k(), i, flag, multi);
++    }
++
++    for (UnitigGraph::size_type i = first; i < last; ++i) {
++      auto &record = records[i - first];
++      if (record.writer != nullptr) {
++        record.writer->WriteContig(record.sequence, graph.k(), i, record.flag,
++                                   record.multi);
++      }
+     }
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/assembly/unitig_graph.cpp b/src/assembly/unitig_graph.cpp
+index 43588c9..0fb9471 100644
+--- a/src/assembly/unitig_graph.cpp
++++ b/src/assembly/unitig_graph.cpp
+@@ -18,7 +18,7 @@ UnitigGraph::UnitigGraph(SDBG *sdbg)
+   AtomicBitVector locks(sdbg_->size());
+   size_t count_palindrome = 0;
+ // assemble simple paths
+-#pragma omp parallel for reduction(+ : count_palindrome)
++#pragma omp parallel for reduction(+ : count_palindrome) num_threads(1)
+   for (uint64_t edge_idx = 0; edge_idx < sdbg_->size(); ++edge_idx) {
+     if (!locks.at(edge_idx) && sdbg_->IsValidEdge(edge_idx) &&
+         sdbg_->NextSimplePathEdge(edge_idx) == SDBG::kNullID &&
+@@ -86,7 +86,7 @@ UnitigGraph::UnitigGraph(SDBG *sdbg)
+   // assemble looped paths
+   std::mutex loop_lock;
+   size_t count_loop = 0;
+-#pragma omp parallel for
++#pragma omp parallel for num_threads(1)
+   for (size_t edge_idx = 0; edge_idx < sdbg_->size(); ++edge_idx) {
+     if (!locks.at(edge_idx) && sdbg_->IsValidEdge(edge_idx)) {
+       std::lock_guard<std::mutex> lk(loop_lock);
+@@ -238,7 +238,7 @@ void UnitigGraph::Refresh(bool set_changed) {
+   }
+ 
+   AtomicBitVector locks(size());
+-#pragma omp parallel for
++#pragma omp parallel for num_threads(1)
+   for (size_type i = 0; i < vertices_.size(); ++i) {
+     auto adapter = MakeSudoAdapter(i);
+     if (adapter.IsStandalone() || (adapter.GetFlag() & kDeleted)) {
+@@ -297,7 +297,7 @@ void UnitigGraph::Refresh(bool set_changed) {
+ 
+   // looped path
+   std::mutex mutex;
+-#pragma omp parallel for
++#pragma omp parallel for num_threads(1)
+   for (size_type i = 0; i < vertices_.size(); ++i) {
+     auto adapter = MakeSudoAdapter(i);
+     if (!adapter.IsStandalone() && !adapter.GetFlag()) {
+diff --git a/src/parallel_hashmap/phmap.h b/src/parallel_hashmap/phmap.h
+index 4fcd42d..274fec1 100644
+--- a/src/parallel_hashmap/phmap.h
++++ b/src/parallel_hashmap/phmap.h
+@@ -36,6 +36,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <iterator>
+ #include <limits>

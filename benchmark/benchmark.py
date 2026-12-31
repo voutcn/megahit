@@ -21,6 +21,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
 
+if __package__:
+    from .oracle import oracle_provenance
+else:
+    from oracle import oracle_provenance
+
 ROOT = Path(__file__).resolve().parent.parent
 BENCHMARK_DIR = ROOT / "benchmark"
 DATA_DIR = BENCHMARK_DIR / "data"
@@ -570,6 +575,7 @@ def _command_output(command):
 
 
 def record_build_provenance(run_set):
+    oracle = oracle_provenance()
     run_root = RESULTS_DIR / run_set
     run_root.mkdir(parents=True, exist_ok=True)
     binary_names = ("megahit_core", "megahit_core_popcnt", "megahit_core_no_hw_accel")
@@ -592,10 +598,6 @@ def record_build_provenance(run_set):
         ):
             key, value = line.split("=", 1)
             cache_values[key] = value
-    diff = subprocess.check_output(
-        ["git", "diff", "--binary", "HEAD", "--", "src", "CMakeLists.txt"],
-        cwd=ROOT,
-    )
     effective_compile_flags = {}
     for target in binary_names:
         flags_path = BUILD_DIR / "CMakeFiles" / f"{target}.dir/flags.make"
@@ -603,18 +605,7 @@ def record_build_provenance(run_set):
         if "-mcpu=apple-m3" not in flags:
             raise ValueError(f"effective compile flags lack -mcpu=apple-m3: {flags_path}")
         effective_compile_flags[target] = flags
-    configure_command = [
-        "cmake", "-S", ".", "-B", "release",
-        "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang",
-        "-DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++",
-        "-DCMAKE_CXX_FLAGS=-I/opt/homebrew/opt/libomp/include -mcpu=apple-m3",
-        "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG",
-        "-DCMAKE_EXE_LINKER_FLAGS=-L/opt/homebrew/opt/libomp/lib -Wl,-rpath,/opt/homebrew/opt/libomp/lib",
-        "-DOpenMP_CXX_FLAGS=-Xpreprocessor -fopenmp",
-        "-DOpenMP_CXX_LIB_NAMES=omp",
-        "-DOpenMP_omp_LIBRARY=/opt/homebrew/opt/libomp/lib/libomp.dylib",
-    ]
+    configure_command = ["bash", str(ROOT / "benchmark/prepare_oracle.sh")]
     provenance = {
         "commands": {
             "configure": configure_command,
@@ -632,11 +623,18 @@ def record_build_provenance(run_set):
             name: file_record(BENCHMARK_DIR / name)
             for name in (
                 "benchmark.py", "datasets.json", "test_benchmark.py",
-                "test_determinism.py", "test_build.py",
+                "test_determinism.py", "test_build.py", "oracle.py",
+                "oracle.patch", "prepare_oracle.sh",
             )
         },
         "git_commit": _command_output(["git", "rev-parse", "HEAD"]),
-        "source_diff_sha256": hashlib.sha256(diff).hexdigest(),
+        "oracle": oracle,
+        "oracle_commit": oracle["commit"],
+        "oracle_url": oracle["url"],
+        "oracle_source_dir": oracle["source_dir"],
+        "patch_sha256": oracle["patch_sha256"],
+        "effective_diff_sha256": oracle["effective_diff_sha256"],
+        "source_diff_sha256": oracle["effective_diff_sha256"],
         "binaries": binaries,
         "effective_compile_flags": effective_compile_flags,
         "cmake_cache": cache_values,

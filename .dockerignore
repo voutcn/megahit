@@ -9,6 +9,7 @@ debug
 benchmark/data
 benchmark/results
 benchmark/scratch
+benchmark/tools
 **/__pycache__
 **/*.pyc
 *.part

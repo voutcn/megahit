@@ -206,28 +206,38 @@ Local diagnostic commands, rejected experiments, and source provenance are in
 `benchmark/results/linux-optimization-review-1/summary.json` (Git-ignored).
 The reported values describe the measured inputs and settings, not a guarantee
 for other workloads.
+
 ## Development and reproduction
 
-Run the Rust and Python suites:
+Prepare the downloaded C++ differential-test oracle, then run the Rust and
+Python suites:
 
 ```sh
+bash benchmark/prepare_oracle.sh
 cargo fmt --manifest-path rust/Cargo.toml -- --check
 cargo test --manifest-path rust/Cargo.toml --locked
 python3 -m unittest discover -s benchmark -t . -p 'test_*.py' -v
 ```
 
-Prepare the public benchmark inputs and native Rust benchmark:
+Prepare the public benchmark inputs, downloaded C++ oracle, and native Rust benchmark:
 
 ```sh
+bash benchmark/prepare_oracle.sh
 python3 benchmark/benchmark.py prepare
 python3 benchmark/rust_benchmark.py build
 python3 benchmark/rust_benchmark.py execute --run-set NAME
 python3 benchmark/rust_benchmark.py verify --run-set NAME
 ```
 
-The native comparison also requires the C++ development oracle and accepted
-baseline described in [benchmark/README.md](benchmark/README.md); neither is
-needed for a normal Rust assembly.
+The C++ oracle is downloaded from `voutcn/megahit` at pinned revision
+`e2342251cadbe1f4a20b671a9794a6ec09931e4e` into the Git-ignored
+`benchmark/tools/megahit-cpp` directory and checked against
+`benchmark/oracle.patch`. C++ source is not tracked in this repository.
+`benchmark/prepare_tools.sh` invokes the same preparation.
+
+The native comparison also requires the downloaded C++ development oracle and
+accepted baseline described in [benchmark/README.md](benchmark/README.md);
+neither is needed for a normal Rust assembly.
 
 Prepare Linux tools and the additional datasets:
 

@@ -181,6 +181,8 @@ def docker_benchmark_command(run_root, platform, inner_command, image=None):
         "--mount",
         f"type=bind,src={ROOT.resolve()},dst=/src,readonly",
         "--mount",
+        f"type=bind,src={lc.oracle_source_dir()},dst=/oracle,readonly",
+        "--mount",
         f"type=bind,src={run_root},dst=/out",
     ]
     for key, value in sorted(_docker_environment(platform).items()):
@@ -260,7 +262,7 @@ def compare_acceptance_runs(runs):
 def _linux_build_script():
     return r'''set -euo pipefail
 mkdir -p /out/linux-build/cpp-release
-cmake -S /src -B /out/linux-build/cpp-release \
+cmake -S /oracle -B /out/linux-build/cpp-release \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=gcc \
   -DCMAKE_CXX_COMPILER=g++ \
@@ -646,6 +648,10 @@ def write_report(run_root, summary):
 
 
 def verify_initial_source_provenance(source_prov):
+    if not source_prov.get("oracle"):
+        raise ValueError(
+            "missing verified C++ oracle provenance; run `bash benchmark/prepare_oracle.sh --source-only`"
+        )
     if not source_prov.get("tracked_tree_clean"):
         raise ValueError("tracked source tree is not clean; commit source before acceptance")
     if source_prov.get("untracked_sources"):
@@ -663,6 +669,8 @@ def verify_unchanged_source_provenance(before, after):
         raise ValueError("tracked source changed during Linux build")
     if after.get("untracked_source_records") != before.get("untracked_source_records"):
         raise ValueError("untracked source records changed during Linux build")
+    if after.get("oracle") != before.get("oracle"):
+        raise ValueError("C++ oracle changed during Linux build")
 
 
 def execute(run_set, platform=lc.DEFAULT_PLATFORM):
@@ -671,6 +679,7 @@ def execute(run_set, platform=lc.DEFAULT_PLATFORM):
     run_root = RESULTS_DIR / run_set
     ensure_fresh_output_directory(run_root)
 
+    lc.prepare_oracle_source()
     source_prov = lc.source_provenance()
     verify_initial_source_provenance(source_prov)
 

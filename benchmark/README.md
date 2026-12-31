@@ -11,24 +11,29 @@ Accession URLs, published MD5 values, byte counts, reference URLs, expected pair
 
 ## Native build
 
-The benchmark uses a one-level `release/` build directory so MEGAHIT's test-data lookup works correctly:
+The C++ implementation is a benchmark oracle only. Download and build it with:
 
 ```bash
-cmake -S . -B release \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang \
-  -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ \
-  -DCMAKE_CXX_FLAGS="-I/opt/homebrew/opt/libomp/include -mcpu=apple-m3" \
-  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" \
-  -DCMAKE_EXE_LINKER_FLAGS="-L/opt/homebrew/opt/libomp/lib -Wl,-rpath,/opt/homebrew/opt/libomp/lib" \
-  -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp" \
-  -DOpenMP_CXX_LIB_NAMES=omp \
-  -DOpenMP_omp_LIBRARY=/opt/homebrew/opt/libomp/lib/libomp.dylib
-cmake --build release --parallel 32
-cmake --build release --target simple_test --parallel 1
+bash benchmark/prepare_oracle.sh
 ```
 
-LLVM 23.1.6 and libomp are expected under `/opt/homebrew/opt`. The complete source and build provenance is recorded for each run set.
+The preparation fetches `https://github.com/voutcn/megahit.git` at pinned revision
+`e2342251cadbe1f4a20b671a9794a6ec09931e4e` into the Git-ignored
+`benchmark/tools/megahit-cpp` directory and applies `benchmark/oracle.patch`.
+The patch preserves the accepted deterministic contig ordering, serial loop
+selection, and LLVM compatibility. The effective diff must exactly match that
+patch. No C++ source is tracked in this repository. Re-running validates the
+revision and effective patch without replacing existing files; an unowned
+nonempty build directory or a different source revision/patch is rejected.
+`release/` contains the generated oracle binaries and `.oracle-source.json`
+with the source URL, revision, directory, patch SHA256, and effective-diff SHA256.
+
+On Apple Silicon, the oracle uses the optimized `-mcpu=apple-m3` Release build
+with LLVM and libomp under `/opt/homebrew/opt` (override with `HOMEBREW_PREFIX`).
+Other hosts use `-march=native`. The unchanged `simple_test` target covers
+k=255 and bundled gzip/bzip2 inputs. `benchmark/prepare_tools.sh` invokes the
+same preparation before building the pinned Rust Docker image. The original
+`benchmark/datasets.json` and accepted provenance are preserved.
 
 ## Native Rust acceptance
 
@@ -52,6 +57,7 @@ The verifier requires every fresh final FASTA and QUAST TSV to be byte-identical
 Run from the repository root:
 
 ```bash
+bash benchmark/prepare_oracle.sh
 python3 -m unittest benchmark/test_benchmark.py -v
 python3 -m unittest benchmark/test_determinism.py -v
 python3 benchmark/benchmark.py prepare
@@ -129,7 +135,7 @@ To reproduce, run the build and preparation commands above, then use `execute --
 
 ## Tool and dataset preparation (extended GAGE-B and Linux tools)
 
-Raw datasets, archives, decompressed references, assembly results, scratch directories, and build caches stay out of Git (`benchmark/data/`, `benchmark/results/`, `benchmark/scratch/`, and `build/` are ignored). No third-party benchmarking tool source is ever cloned or vendored into this repository: tools come from distribution packages, the digest-pinned official Rust base image, the existing C++ source oracle in `src/`, and the digest-pinned QUAST 5.3.0 image. Container assembly runs never mount a Docker socket.
+Raw datasets, archives, decompressed references, assembly results, scratch directories, and build caches stay out of Git (`benchmark/data/`, `benchmark/results/`, `benchmark/scratch/`, and `build/` are ignored). The sole third-party source checkout is the pinned C++ oracle in Git-ignored `benchmark/tools/megahit-cpp`, used only for differential tests and benchmarking. Other tools come from distribution packages, the digest-pinned official Rust base image, and the digest-pinned QUAST 5.3.0 image. Container assembly runs never mount a Docker socket.
 
 Prepare tools and inputs from the repository root:
 
@@ -181,13 +187,13 @@ bash benchmark/pre_push.sh --check-artifact-policy
 
 ### Default scope (`bash benchmark/pre_push.sh`)
 
-- Runs `git diff --check` on both the working tree and staged changes (`git diff --cached --check`), and checks staged paths with a null-safe artifact policy. It rejects staged `benchmark/data/`, `benchmark/results/`, and `benchmark/scratch/` files (even with `git add -f`), vendor/external/`third_party` directories, and newly staged sequence/reference payloads or archives (`.fastq`, `.fq`, `.fa`, `.fasta`, `.fna` and their compressed forms, `.tgz`/`.tar*`/`.zip`, etc.). Source, tests, manifests, docs, bundled `test_data/` toy inputs, and modifications to existing tracked files outside those payload directories are allowed.
+- Runs `git diff --check` on both the working tree and staged changes (`git diff --cached --check`), and checks staged paths with a null-safe artifact policy. It rejects staged `benchmark/data/`, `benchmark/results/`, `benchmark/scratch/`, and `benchmark/tools/` files (even with `git add -f`), vendor/external/`third_party` directories, and newly staged sequence/reference payloads or archives (`.fastq`, `.fq`, `.fa`, `.fasta`, `.fna` and their compressed forms, `.tgz`/`.tar*`/`.zip`, etc.). Source, tests, manifests, docs, bundled `test_data/` toy inputs, and modifications to existing tracked files outside those payload directories are allowed.
 - Runs `cargo fmt --manifest-path rust/Cargo.toml -- --check` and locked Rust tests (`cargo test --locked`) into an isolated Cargo target directory. The Cargo suite exercises its non-ignored end-to-end tests and never passes `--ignored` or `--include-ignored`: the ignored separate 2× speed test (`real_datasets_match_accepted_cpp_baseline_and_speed_gate`) is not run and is not claimed to pass.
 - Runs all Python tests via discovery: `python3 -m unittest discover -s benchmark -t . -p 'test_*.py' -v` (`benchmark/__init__.py` makes the directory discoverable as a package).
-- Configures and builds an unchanged C++ `Release` build (`-O3 -DNDEBUG`) in a fresh directory with host-native CPU flags (`-mcpu=native` with Homebrew LLVM/libomp on Apple Silicon; `-march=native` on Linux and other non-Apple-Silicon hosts) and verifies the native flag in generated target flags. On Apple Silicon only the tested Homebrew LLVM + libomp setup is supported (prefix from `HOMEBREW_PREFIX`, default `/opt/homebrew`): the gate preflights `clang`, `clang++`, `libomp.dylib`, and headers before dataset preparation or host build/test steps and fails early with an actionable `brew install llvm libomp` message if any are missing, never falling back to an OpenMP-less C++ build. It runs the unchanged C++ `simple_test` target (`--parallel 1`, covering `--test`, k=255, and the bundled inputs), plus explicit `gzip -t` and `bzip2 -t` checks of `test_data/r1.il.fa.gz` and `test_data/r2.il.fa.bz2`.
+- Configures and builds the pinned, patched C++ oracle in `Release` mode (`-O3 -DNDEBUG`) in a fresh directory with host-native CPU flags (`-mcpu=native` with Homebrew LLVM/libomp on Apple Silicon; `-march=native` on Linux and other non-Apple-Silicon hosts) and verifies the native flag in generated target flags. On Apple Silicon only the tested Homebrew LLVM + libomp setup is supported (prefix from `HOMEBREW_PREFIX`, default `/opt/homebrew`): the gate preflights `clang`, `clang++`, `libomp.dylib`, and headers before dataset preparation or host build/test steps and fails early with an actionable `brew install llvm libomp` message if any are missing, never falling back to an OpenMP-less C++ build. It runs the unchanged C++ `simple_test` target (`--parallel 1`, covering `--test`, k=255, and the bundled inputs), plus explicit `gzip -t` and `bzip2 -t` checks of `test_data/r1.il.fa.gz` and `test_data/r2.il.fa.bz2`.
 - Builds fresh native optimized Rust release binaries (`RUSTFLAGS="-C target-cpu=native"`, thin LTO, one code-generation unit, `--locked --bins`). It checks binary existence/non-emptiness, verifies `file` architecture/format output (`Mach-O` on macOS, `ELF` on Linux) per native binary (Rust `megahit`/`megahit_core` and the three C++ `megahit_core*` executables), checks their real dynamic linkage (`otool -L` on macOS, `ldd` on Linux, rejecting `not found` or non-object outputs), and executes `megahit_core dumpversion` for both C++ and Rust. The C++ `megahit` entry point is the Python driver script and is checked separately for non-empty existence.
 
-Every host build, Cargo target, and test log lives in a fresh, Git-ignored per-run directory under `build/pre-push/<timestamp-pid>/`. A `test_data` symlink next to `cpp-release` makes the bundled C++ test inputs visible without touching the repository root. The historical `release/` build and accepted run directories in `benchmark/results/` are never configured into or overwritten. Default mode does not require a clean tree.
+Every pre-push host build, Cargo target, and test log lives in a fresh, Git-ignored per-run directory under `build/pre-push/<timestamp-pid>/`. A `test_data` symlink next to `cpp-release` makes the bundled C++ test inputs visible without touching the repository root. `release/` is the managed oracle build directory: `prepare_oracle.sh` may configure or rebuild it only when its `.oracle-source.json` matches the pinned source and patch, and rejects unowned nonempty directories or mismatched provenance. Historical `benchmark/results/` directories are never configured into or overwritten. Default mode does not require a clean tree.
 
 ### Full scope (`bash benchmark/pre_push.sh --full`)
 
@@ -208,12 +214,13 @@ Each invocation writes all command logs and a machine-readable `summary.json` (c
 ### Native Linux build and test checks (`linux_check.py`)
 
 ```bash
+bash benchmark/prepare_oracle.sh --source-only
 python3 benchmark/linux_check.py --platform linux/arm64
 # optional: also prepare/validate extended inputs before the Linux checks
 python3 benchmark/linux_check.py --platform linux/arm64 --datasets
 ```
 
-`benchmark/linux_check.py` builds the platform-specific image tag (`megahit-linux:task2-arm64` for `linux/arm64`, `megahit-linux:task2-amd64` for `linux/amd64`), mounts the checkout read-only at `/src` and a fresh isolated `build/linux/...` directory at `/out`, builds C++ Release and Rust release binaries fresh, runs locked Cargo tests, C++ `simple_test` (including k=255 and bundled gzip/bzip2 test inputs), and two fresh bundled Rust runs. It asserts the resolved image platform, `uname`/package machine, and ELF `file` architecture match the requested platform (no Mach-O reuse), and records source diff/untracked-source SHA256 provenance, binary hashes, image digests, and package versions. Only native `linux/arm64` is verified here; `linux/amd64` emulation is an untested option.
+`benchmark/linux_check.py` prepares and validates the pinned oracle before starting Docker, mounts it read-only at `/oracle`, and rejects any change to its provenance after the build. It builds the platform-specific image tag (`megahit-linux:task2-arm64` for `linux/arm64`, `megahit-linux:task2-amd64` for `linux/amd64`), mounts the checkout read-only at `/src` and a fresh isolated `build/linux/...` directory at `/out`, builds C++ Release and Rust release binaries fresh, runs locked Cargo tests, C++ `simple_test` (including k=255 and bundled gzip/bzip2 test inputs), and two fresh bundled Rust runs. It asserts the resolved image platform, `uname`/package machine, and ELF `file` architecture match the requested platform (no Mach-O reuse), and records source diff/untracked-source SHA256 provenance, binary hashes, image digests, and package versions. Only native `linux/arm64` is verified here; `linux/amd64` emulation is an untested option.
 
 `--datasets` only downloads/validates the extended datasets as preparation for separate extended acceptance; it does not run the extended assemblies. That acceptance is `benchmark/linux_benchmark.py`.
 
@@ -222,6 +229,7 @@ python3 benchmark/linux_check.py --platform linux/arm64 --datasets
 Commit the source/tests/scripts first so the tracked tree is clean, then run from the repository root:
 
 ```bash
+bash benchmark/prepare_oracle.sh --source-only
 python3 benchmark/linux_benchmark.py --run-set NAME
 # or explicitly:
 python3 benchmark/linux_benchmark.py --run-set NAME --platform linux/arm64
